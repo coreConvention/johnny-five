@@ -692,6 +692,14 @@ MCP connections are established at task/session init. If Docker is unavailable t
 - **`docker compose up -d` → "external volume not found"** — run
   `docker volume create johnny-five-data` first. The compose file declares the volume
   `external` so it is never auto-created or accidentally clobbered.
+- **ECONNRESET, or `curl: (52) Empty reply from server`, from the host while the server
+  answers inside the container** (Windows, Docker Desktop) — the host port forward points
+  at an old container address. Docker Desktop's engine can crash and restart itself, and
+  the forwards are not refreshed after that. The compose file pins the server at
+  `10.250.2.10` so a stale forward still reaches it (#56). On a container created before
+  the pin, `docker compose restart johnny-five` makes a fresh forward. Changing the
+  network's subnet needs the network recreated: stop the stacks that join it
+  (hermes, n8n), `docker compose down && docker compose up -d` here, then start them again.
 - **`TypeError: 'NoneType' object is not callable`, or a 404 on `/messages/`** — you're
   on a build that predates the Mount-based SSE fix. Rebuild from latest. SSE requires
   Starlette ≥ 0.46. A `POST /messages/?session_id=...`

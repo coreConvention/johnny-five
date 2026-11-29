@@ -1,3 +1,8 @@
+# Fixed project name: other stacks join this network as `johnny-five_default`,
+# and without it compose names the project after the folder, so running this
+# file from a git worktree would start a second, separate stack (#56).
+name: johnny-five
+
 services:
   johnny-five:
     build: .
@@ -17,6 +22,15 @@ services:
     # same dual-endpoint server; "sse" is kept here so existing tooling and docs
     # quoting this command keep matching.
     command: ["--transport", "sse", "--port", "8787"]
+    # A fixed address (#56). On Windows, Docker Desktop's port forward for 8787
+    # remembers the address the container had when the forward was made, and an
+    # engine crash-recovery restarts every container without refreshing it. Other
+    # stacks join this network (hermes, n8n), so start order, and with it every
+    # dynamic address, changes. Unpinned, :8787 then reached another container
+    # and clients saw ECONNRESET while the server was healthy.
+    networks:
+      default:
+        ipv4_address: 10.250.2.10
 
   # Read-only memory dashboard + REST API (Tier A / A1). A SEPARATE service
   # from the MCP server above (never mounted into it) that reads the SAME DB
@@ -36,6 +50,22 @@ services:
       - MEMORY_DB_PATH=/data/memory.db
       - MEMORY_MODEL=all-MiniLM-L6-v2
     command: ["--transport", "api", "--host", "0.0.0.0", "--port", "8788"]
+    networks:
+      default:
+        ipv4_address: 10.250.2.11  # pinned for the same reason as the server (#56)
+
+networks:
+  # The network other stacks join as `johnny-five_default` (external there).
+  # Pinned services take .10 and up; `ip_range` makes .128/25 the ONLY pool
+  # Docker hands out on its own, so a joining container can never take a pinned
+  # address. 10.x, not 172.x: Windows re-picks its WSL and Default Switch ranges
+  # from 172.16-31 at every boot, so a fixed 172.x subnet could collide later.
+  default:
+    ipam:
+      config:
+        - subnet: 10.250.2.0/24
+          ip_range: 10.250.2.128/25
+          gateway: 10.250.2.1
 
 volumes:
   johnny-five-data:
