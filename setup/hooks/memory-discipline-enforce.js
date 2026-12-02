@@ -15,7 +15,8 @@
 //
 // Bypass / override:
 //   - If state already shows stop_overrides field set to true, the hook
-//     allows the Stop and clears it (one-shot bypass set by the assistant).
+//     allows the Stop and resets the counters, which clears the flag
+//     (one-shot bypass set by the assistant).
 //   - The block can be lifted permanently for a session by writing
 //     {"disabled": true} into the state file.
 //
@@ -23,7 +24,10 @@
 //   - {"decision": "block", "reason": "..."} → blocks Stop, reason injected
 //   - exit 0 with no output → allows Stop
 //
-// Counters reset on every successful (allowed) Stop.
+// Counters reset on every allowed Stop that ends a turn: the all-clear, the
+// one-shot bypass, and the re-entry Stop that answers a block. Any exit that
+// allows a Stop without resetting carries this turn's edits and correction into
+// the next turn, which is then blocked for work it never did (issue #58).
 
 const {
   isStopHookReentry,
@@ -35,29 +39,37 @@ const {
 
 const HEAVY_EDIT_THRESHOLD = 3;
 
-function resetCounters(p) {
-  writeState(p, { edits: 0, stores: 0, searches: 0, turnStart: Date.now() });
+// Starts the next turn from zero. Drops the bypass flag and any correction
+// marker with the counts; only a session-level disable outlives a turn.
+function resetCounters(p, prior = {}) {
+  const fresh = { edits: 0, stores: 0, searches: 0, turnStart: Date.now() };
+  if (prior.disabled === true) { fresh.disabled = true; }
+  writeState(p, fresh);
 }
 
 function main() {
   const payload = safeReadStdin();
   if (!payload) { process.exit(0); }
 
-  // Only enforce on the FIRST stop attempt of a turn, not on re-entry where
-  // the assistant is already responding to our block (avoids loops).
-  if (isStopHookReentry(payload)) { process.exit(0); }
-
   const sessionId = payload.session_id || 'unknown';
   const sp = statePath('memory-discipline', sessionId);
   const state = readState(sp, { edits: 0, stores: 0 });
+
+  // Only enforce on the FIRST stop attempt of a turn, not on re-entry where
+  // the assistant is already responding to a block (avoids loops). The turn
+  // ends here, so reset now: this also consumes a bypass flag written in answer
+  // to the block, instead of leaving it for the next turn's Stop.
+  if (isStopHookReentry(payload)) {
+    resetCounters(sp, state);
+    process.exit(0);
+  }
 
   // Honor session-level disable
   if (state.disabled === true) { process.exit(0); }
 
   // Honor one-shot bypass
   if (state.stop_overrides === true) {
-    state.stop_overrides = false;
-    writeState(sp, state);
+    resetCounters(sp, state);
     process.exit(0);
   }
 

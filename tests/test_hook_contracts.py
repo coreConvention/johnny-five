@@ -347,6 +347,66 @@ def test_stop_hook_active_does_not_create_continuation_loop(tmp_path: Path) -> N
     assert result.stdout == ""
 
 
+def _discipline_state_file(temp_home: Path) -> Path:
+    return temp_home / "hooks" / "state" / "memory-discipline-codex-session-001.json"
+
+
+def _stop(temp_home: Path, *, reentry: bool = False) -> subprocess.CompletedProcess[str]:
+    payload = _fixture("codex-stop.json") | {"stop_hook_active": reentry}
+    result = _run_node_hook("memory-discipline-enforce.js", payload, temp_home)
+    assert result.returncode == 0
+    return result
+
+
+@pytest.mark.parametrize("reentry", [False, True], ids=["bypass-on-first-stop", "bypass-after-block"])
+def test_allowed_stop_starts_the_next_turn_from_zero(tmp_path: Path, reentry: bool) -> None:
+    """Issue #58: a stop the hook allows ends the turn, so the next turn starts from zero.
+
+    The one-shot bypass used to clear only its flag, and the stop that answers a
+    block (stop_hook_active) left the state untouched, so the flag was consumed a
+    turn late. Either way the heavy turn's edit count and its correction carried
+    on, and later turns that edited nothing were blocked again.
+    """
+    state_file = _discipline_state_file(tmp_path)
+    state_file.parent.mkdir(parents=True)
+    # The turn opened on a correction (as user-prompt-correction.sh records one), then edited heavily.
+    state_file.write_text(
+        json.dumps({"correction_seen": True, "searches_at_correction": 0}), encoding="utf-8"
+    )
+    for _ in range(3):
+        result = _run_node_hook("memory-discipline-track.js", _fixture("codex-post-tool-use.json"), tmp_path)
+        assert result.returncode == 0
+
+    if reentry:
+        assert json.loads(_stop(tmp_path).stdout)["decision"] == "block"
+
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    state_file.write_text(json.dumps(state | {"stop_overrides": True}), encoding="utf-8")
+
+    assert _stop(tmp_path, reentry=reentry).stdout == ""
+
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert set(state) == {"edits", "stores", "searches", "turnStart"}
+    assert (state["edits"], state["stores"], state["searches"]) == (0, 0, 0)
+
+    # Two later turns that edit nothing. The second is the one a flag consumed a
+    # turn late used to block, because the consumption reset nothing.
+    for _ in range(2):
+        assert _stop(tmp_path).stdout == ""
+
+
+def test_stop_answering_a_block_keeps_the_session_disable(tmp_path: Path) -> None:
+    state_file = _discipline_state_file(tmp_path)
+    state_file.parent.mkdir(parents=True)
+    state_file.write_text(json.dumps({"disabled": True, "edits": 5, "stores": 0}), encoding="utf-8")
+
+    assert _stop(tmp_path, reentry=True).stdout == ""
+
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert state["disabled"] is True
+    assert state["edits"] == 0
+
+
 def test_correction_hook_matches_codex_correction_prompt(tmp_path: Path) -> None:
     payload = _fixture("codex-user-prompt-submit.json") | {
         "prompt": "Actually, use the canonical Johnny-Five container."
