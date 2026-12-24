@@ -104,7 +104,7 @@ Claude Code compacts context when it fills up. Compaction strips prompt-specific
 Two command-type hooks bridge into johnny-five via `docker exec` (no new transport required):
 
 - `precompact-enforce.sh` runs on `PreCompact` after the prompt-type hook. It queries johnny-five for a recent `session-state` memory scoped to the current project. If found (model complied), it emits `{"continue": true}`. If not, it *writes a mechanical floor* itself — branch name, cwd, `git status --porcelain`, session id — with tags `[session-state, precompact, mechanical-floor]`, importance 7. The branch, cwd and status come from the session's own checkout, so a floor written in a git worktree names that worktree. Compaction always proceeds; there is always something to resume from.
-- `session-start-recall.sh` runs on `SessionStart`. It calls `memory_recall` scoped to the project directory (see [How hooks choose `project_dir`](#how-hooks-choose-project_dir)), formats the top results as a Markdown `# Resume Context` block, and emits `hookSpecificOutput.additionalContext`.
+- `session-start-recall.sh` runs on `SessionStart`. It calls `memory_recall` scoped to the project directory (see [How hooks choose `project_dir`](#how-hooks-choose-project_dir)), formats the top results as a Markdown `# Resume Context` block, and emits `hookSpecificOutput.additionalContext`. The recall is ranked against the work in hand, taken from the first of these that exists: the opening of the project's newest session-state; on a topic branch, the branch name and the subjects of its last three non-merge commits; otherwise no query text, which loads the always-load memories only.
 
 ### How hooks choose `project_dir`
 

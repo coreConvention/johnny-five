@@ -450,30 +450,30 @@ def _git(repo: Path, *args: str, env: dict[str, str]) -> None:
     subprocess.run(["git", *args], cwd=repo, env=env, check=True, capture_output=True)
 
 
+def _isolated_git_env(tmp_path: Path) -> dict[str, str]:
+    """A git environment cut off from the machine's config (signing, hooksPath)."""
+    empty_config = tmp_path / "gitconfig"
+    empty_config.write_text("", encoding="utf-8")
+    return _clean_env({"GIT_CONFIG_GLOBAL": str(empty_config), "GIT_CONFIG_NOSYSTEM": "1"})
+
+
+def _git_as_test_user(repo: Path, *args: str, env: dict[str, str]) -> None:
+    _git(repo, "-c", "user.name=j5-test", "-c", "user.email=j5-test@example.invalid", *args, env=env)
+
+
+def _commit(repo: Path, subject: str, env: dict[str, str]) -> None:
+    _git_as_test_user(repo, "commit", "-q", "--allow-empty", "-m", subject, env=env)
+
+
 @pytest.fixture()
 def repo_with_worktree(tmp_path: Path) -> tuple[Path, Path]:
     """A main checkout plus a linked worktree on branch ``topic``."""
-    # Isolate the fixture from the machine's git config (signing, hooksPath).
-    empty_config = tmp_path / "gitconfig"
-    empty_config.write_text("", encoding="utf-8")
-    env = _clean_env({"GIT_CONFIG_GLOBAL": str(empty_config), "GIT_CONFIG_NOSYSTEM": "1"})
+    env = _isolated_git_env(tmp_path)
 
     main = tmp_path / "main"
     (main / "sub").mkdir(parents=True)
     _git(main, "init", "-q", "-b", "main", env=env)
-    _git(
-        main,
-        "-c",
-        "user.name=j5-test",
-        "-c",
-        "user.email=j5-test@example.invalid",
-        "commit",
-        "-q",
-        "--allow-empty",
-        "-m",
-        "init",
-        env=env,
-    )
+    _commit(main, "init", env)
     worktree = tmp_path / "worktrees" / "brave-turing-1a2b3c"
     _git(main, "worktree", "add", "-q", "-b", "topic", str(worktree), env=env)
     return main, worktree
@@ -579,10 +579,18 @@ def test_project_dir_ignores_an_inherited_git_dir(
 
 # ---------------------------------------------------------------------------
 # Hooks end to end with the Codex payload shape. A stub `docker` reports the
-# running containers and echoes the scope the hook would send to Johnny-Five.
+# running containers and echoes the scope the hook would send to Johnny-Five:
+# only what `docker exec -e` forwards, since nothing else reaches the container.
 # ---------------------------------------------------------------------------
 
-_SCOPE_KEYS = ("NB_CWD", "NB_SESSION_CWD", "NB_SESSION_ROOT", "NB_BRANCH", "NB_SID")
+_SCOPE_KEYS = (
+    "NB_CWD",
+    "NB_SESSION_CWD",
+    "NB_SESSION_ROOT",
+    "NB_BRANCH",
+    "NB_SID",
+    "NB_BRANCH_CONTEXT",
+)
 
 _DOCKER_SCOPE_STUB = r'''
 docker() {
@@ -592,11 +600,20 @@ docker() {
     fi
     if [ "$1" = "exec" ]; then
         cat >/dev/null
+        local forwarded=""
+        while [ $# -gt 0 ]; do
+            if [ "$1" = "-e" ]; then
+                forwarded="$forwarded $2"
+                shift
+            fi
+            shift
+        done
         python -c '
 import json, os, sys
-scope = {key: os.environ.get(key, "") for key in sys.argv[2:]}
+forwarded = sys.argv[2].split()
+scope = {key: os.environ.get(key, "") if key in forwarded else "" for key in sys.argv[3:]}
 print(json.dumps({"hookSpecificOutput": {"hookEventName": sys.argv[1], "additionalContext": json.dumps(scope)}}), end="")
-' "$J5_TEST_EVENT" NB_CWD NB_SESSION_CWD NB_SESSION_ROOT NB_BRANCH NB_SID
+' "$J5_TEST_EVENT" "$forwarded" NB_CWD NB_SESSION_CWD NB_SESSION_ROOT NB_BRANCH NB_SID NB_BRANCH_CONTEXT
         return 0
     fi
     return 1
@@ -686,6 +703,103 @@ def test_session_start_does_not_call_an_overridden_clone_a_worktree(
 
     assert scope["NB_CWD"] == "Z:/Personal/override"
     assert scope["NB_SESSION_ROOT"] == ""
+
+
+# Recall query fallback (issue #60). With no session-state to go on, the hook
+# describes the work from the checkout's topic branch: its name and the subjects
+# of its last few commits. The default branch and a detached HEAD say nothing
+# about the work, so they send no text.
+
+
+def _topic_branch_context(checkout: Path, env: dict[str, str] | None = None) -> str:
+    result = _run_runtime('j5_topic_branch_context "$1"', str(checkout), cwd=checkout, env=env)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def test_session_start_on_a_topic_branch_sends_branch_and_commit_subjects(
+    repo_with_worktree: tuple[Path, Path], tmp_path: Path
+) -> None:
+    _, worktree = repo_with_worktree
+    env = _isolated_git_env(tmp_path)
+    for subject in ("first change", "second change", "third change"):
+        _commit(worktree, subject, env)
+
+    scope = _run_hook_for_scope(
+        "session-start-recall.sh", "codex-session-start.json", worktree, tmp_path
+    )
+
+    # Newest first, three at most: the fourth-newest subject, "init", is left out.
+    assert scope["NB_BRANCH_CONTEXT"] == "topic third change second change first change"
+
+
+def test_session_start_on_the_default_branch_sends_no_branch_context(
+    repo_with_worktree: tuple[Path, Path], tmp_path: Path
+) -> None:
+    main, _ = repo_with_worktree
+
+    scope = _run_hook_for_scope(
+        "session-start-recall.sh", "codex-session-start.json", main, tmp_path
+    )
+
+    assert scope["NB_BRANCH_CONTEXT"] == ""
+
+
+def test_topic_branch_without_commits_of_its_own_still_names_the_branch(
+    repo_with_worktree: tuple[Path, Path],
+) -> None:
+    _, worktree = repo_with_worktree
+
+    assert _topic_branch_context(worktree) == "topic init"
+
+
+def test_topic_branch_context_leaves_out_merge_commits(
+    repo_with_worktree: tuple[Path, Path], tmp_path: Path
+) -> None:
+    main, worktree = repo_with_worktree
+    env = _isolated_git_env(tmp_path)
+    _commit(worktree, "topic work", env)
+    _commit(main, "mainline work", env)
+    _git_as_test_user(
+        worktree, "merge", "-q", "--no-ff", "-m", "Merge branch main into topic", "main", env=env
+    )
+
+    context = _topic_branch_context(worktree)
+
+    assert "Merge branch" not in context
+    assert "topic work" in context
+    assert "mainline work" in context
+
+
+def test_detached_head_has_no_topic_branch_context(
+    repo_with_worktree: tuple[Path, Path], tmp_path: Path
+) -> None:
+    _, worktree = repo_with_worktree
+    _git(worktree, "checkout", "-q", "--detach", env=_isolated_git_env(tmp_path))
+
+    assert _topic_branch_context(worktree) == ""
+
+
+def test_default_branch_under_another_name_is_read_from_origin_head(
+    repo_with_worktree: tuple[Path, Path], tmp_path: Path
+) -> None:
+    main, _ = repo_with_worktree
+    env = _isolated_git_env(tmp_path)
+    _git(main, "branch", "-m", "trunk", env=env)
+
+    # Nothing says "trunk" is the default branch, so it reads as a topic branch.
+    assert _topic_branch_context(main) == "trunk init"
+
+    _git(main, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk", env=env)
+
+    assert _topic_branch_context(main) == ""
+
+
+def test_outside_a_repository_there_is_no_topic_branch_context(tmp_path: Path) -> None:
+    plain = tmp_path / "plain"
+    plain.mkdir()
+
+    assert _topic_branch_context(plain, env={"GIT_CEILING_DIRECTORIES": str(tmp_path)}) == ""
 
 
 def test_precompact_scopes_to_main_checkout_but_records_the_worktree(
