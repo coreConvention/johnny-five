@@ -126,7 +126,10 @@ if [ -n "$FM_MARKER" ]; then
         # in front of them describes the client, not the work, and can run to
         # thousands of characters, so it goes before the text is cut. Read from
         # the payload itself, so newlines in the prompt cost nothing here.
-        FM_QUERY="$(printf '%s' "$J5_PAYLOAD" | python -c '
+        # -I keeps the project folder off the import path: this runs inside
+        # the project, where a file named like a standard module would
+        # otherwise be imported in its place.
+        FM_QUERY="$(printf '%s' "$J5_PAYLOAD" | python -I -c '
 import json, re, sys
 
 try:
