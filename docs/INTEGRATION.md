@@ -167,6 +167,7 @@ The scripts require exactly one running container named `johnny-five`. If anothe
 Two more command-type hooks:
 
 - `user-prompt-correction.sh` (UserPromptSubmit) regex-matches the user's message for correction signals (`actually`, `wrong`, `incorrect`, `already told`, `you forgot`, `that's not right`, `course-correct`, `no, that/you`). On a match, it runs `memory_search` with the message as query, `token_budget=600`, top-3, and injects the results as `additionalContext`. Claude sees "possibly-relevant prior lessons" before responding to the correction.
+- The same hook also looks up memories **once per session, with the text of the session's first message**. That message is the best description of the work in hand any hook sees: the session-start hook runs before it exists, and can only go by the last session-state or the branch. The hook takes the user's own words (a block of context the client puts in front of them is dropped, and so is a scheduled task's standing prompt), asks the engine for the 10 rows that best match them, and prints up to 5 under `# Memories matching this session's first message`. Older session checkpoints and rows that are only loosely related are left out, so it can print nothing. For this one call the engine ranks by match alone (`MEMORY_BETA`, `MEMORY_GAMMA` and `MEMORY_DELTA` are set to 0 in the hook's own process), because recency of reads, read counts and importance put the same long-standing rows first whatever the message says. A marker file, `~/.claude/hooks/state/first-message-<session>`, records that the lookup was tried, so every later message costs one file test and no call into the container. The first message itself waits for one container call.
 - `tool-failure-tracker.js` (PostToolUse) hashes `(tool_name, tool_input)` per call. After the third failure of the same signature in a session, injects an advisory: "before retrying, consider `memory_search` for prior workarounds." Session state persists to `~/.claude/hooks/state/tool-failures-<session>.json`; files older than 7 days are cleaned up automatically.
 
 ### Installation
@@ -180,13 +181,19 @@ Two more command-type hooks:
 2. **Extend** `~/.claude/settings.json` with the `UserPromptSubmit` and `PostToolUse` entries from [`setup/hooks.json.enforced.snippet`](../setup/hooks.json.enforced.snippet). If you already have other `PostToolUse` hooks (e.g. a context-monitor), **add** the tool-failure-tracker to the array rather than replacing.
 3. **Verify** with synthetic payloads:
    ```bash
-   # positive correction-signal test
-   echo '{"session_id":"test","cwd":"'"$(pwd)"'","prompt":"actually you already told me about X"}' \
+   # first message of a session: one lookup with the message's own text
+   echo '{"session_id":"verify-1","cwd":"'"$(pwd)"'","prompt":"a sentence about work you have stored memories for"}' \
+     | bash ~/.claude/hooks/user-prompt-correction.sh
+   # expect: JSON with additionalContext, or empty output when nothing matches well.
+   # Use a new session_id to repeat this step: the lookup runs once per session.
+
+   # a later message with a correction signal
+   echo '{"session_id":"verify-1","cwd":"'"$(pwd)"'","prompt":"actually you already told me about X"}' \
      | bash ~/.claude/hooks/user-prompt-correction.sh
    # expect: JSON with additionalContext
 
-   # negative (no correction signal)
-   echo '{"session_id":"test","cwd":"'"$(pwd)"'","prompt":"hello"}' \
+   # a later message without one
+   echo '{"session_id":"verify-1","cwd":"'"$(pwd)"'","prompt":"hello"}' \
      | bash ~/.claude/hooks/user-prompt-correction.sh
    # expect: empty output
 

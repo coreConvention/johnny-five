@@ -432,6 +432,193 @@ def test_correction_hook_matches_codex_correction_prompt(tmp_path: Path) -> None
 
 
 # ---------------------------------------------------------------------------
+# First-message lookup (issue #65). The prompt hook looks up memories with the
+# text of a session's first message, once. Here the whole hook runs: bash, the
+# Python it starts on the host, and the Python it pipes to `docker exec`, which
+# a stub runs against a stand-in for the engine that records each search.
+# ---------------------------------------------------------------------------
+
+_FAKE_ENGINE = '''
+import json, os
+
+async def tool_memory_search(**kwargs):
+    weights = {name: os.environ.get(name) for name in ("MEMORY_BETA", "MEMORY_GAMMA", "MEMORY_DELTA")}
+    with open(os.environ["J5_TEST_SEARCHES"], "a", encoding="utf-8") as log:
+        log.write(json.dumps({"kwargs": kwargs, "weights": weights}) + "\\n")
+    return {"results": json.loads(os.environ["J5_TEST_ROWS"])}
+'''
+
+# `docker exec` runs the piped Python on the host. Only variables the hook
+# forwards with -e are left set, since nothing else would reach the container.
+_DOCKER_RUNS_THE_PIPED_PYTHON = r'''
+docker() {
+    if [ "$1" = "ps" ]; then
+        printf 'johnny-five\n'
+        return 0
+    fi
+    if [ "$1" = "exec" ]; then
+        local forwarded=" "
+        while [ $# -gt 0 ]; do
+            if [ "$1" = "-e" ]; then
+                forwarded="$forwarded$2 "
+                shift
+            fi
+            shift
+        done
+        (
+            for name in NB_CWD NB_QUERY; do
+                case "$forwarded" in *" $name "*) ;; *) unset "$name" ;; esac
+            done
+            PYTHONPATH="$J5_TEST_ENGINE" python -
+        )
+        return $?
+    fi
+    return 1
+}
+export -f docker
+"$1"
+'''
+
+_FIRST_MESSAGE_ROWS: list[dict[str, Any]] = [
+    {"id": "m1", "type": "lesson", "tags": [], "content": "MATCHINGLESSON",
+     "semantic_score": 0.7, "lexical_score": 0.5, "score": 0.4, "created_at": "2026-12-01T00:00:00+00:00"},
+]
+
+
+class _PromptHook:
+    """The prompt hook deployed into a temporary home, with every search it makes recorded."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.hooks = tmp_path / "hooks"
+        self.hooks.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(HOOKS_DIR / "user-prompt-correction.sh", self.hooks)
+        shutil.copytree(HOOKS_DIR / "lib", self.hooks / "lib", dirs_exist_ok=True)
+        self.engine = tmp_path / "engine"
+        (self.engine / "claude_memory" / "mcp").mkdir(parents=True)
+        (self.engine / "claude_memory" / "__init__.py").write_text("", encoding="utf-8")
+        (self.engine / "claude_memory" / "mcp" / "__init__.py").write_text("", encoding="utf-8")
+        (self.engine / "claude_memory" / "mcp" / "tools.py").write_text(_FAKE_ENGINE, encoding="utf-8")
+        self.log = tmp_path / "searches.jsonl"
+        self.cwd = tmp_path / "project"
+        self.cwd.mkdir()
+
+    def submit(self, prompt: str, session_id: str | None = "session-65") -> str:
+        """Run the hook on one message; return the context it adds, or '' when it adds none."""
+        payload: dict[str, Any] = {"cwd": str(self.cwd), "hook_event_name": "UserPromptSubmit", "prompt": prompt}
+        if session_id is not None:
+            payload["session_id"] = session_id
+        result = subprocess.run(
+            [
+                _bash_executable(),
+                "-c",
+                _DOCKER_RUNS_THE_PIPED_PYTHON,
+                "j5-test",
+                _git_bash_path(self.hooks / "user-prompt-correction.sh"),
+            ],
+            input=json.dumps(payload),
+            cwd=self.cwd,
+            env=_clean_env(
+                {
+                    "J5_TEST_ENGINE": str(self.engine),
+                    "J5_TEST_SEARCHES": str(self.log),
+                    "J5_TEST_ROWS": json.dumps(_FIRST_MESSAGE_ROWS),
+                    # The stand-in project is not a repository; without the
+                    # ceiling git would find the one this test suite lives in.
+                    "GIT_CEILING_DIRECTORIES": str(self.cwd.parent),
+                }
+            ),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            check=False,
+            timeout=90,
+        )
+        assert result.returncode == 0, result.stderr
+        if not result.stdout:
+            return ""
+        return json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+
+    def searches(self) -> list[dict[str, Any]]:
+        if not self.log.is_file():
+            return []
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+
+
+_FIRST_MESSAGE_HEADER = "# Memories matching this session's first message"
+
+
+def test_first_message_is_looked_up_with_the_users_own_words(tmp_path: Path) -> None:
+    hook = _PromptHook(tmp_path)
+
+    # Several lines, behind a block of context the client put in front of them.
+    context = hook.submit(
+        "<system-reminder>\nINJECTED CONTEXT, not the user's words\n</system-reminder>\n"
+        "Port the importer\nto the <b>new</b> schema"
+    )
+
+    assert context.startswith(f"{_FIRST_MESSAGE_HEADER}\n- [lesson, 2026-12-01] MATCHINGLESSON\n")
+    [search] = hook.searches()
+    assert search["kwargs"]["query"] == "Port the importer to the new schema"
+    assert Path(search["kwargs"]["project_dir"]).resolve() == hook.cwd.resolve()
+    assert search["weights"] == {"MEMORY_BETA": "0", "MEMORY_GAMMA": "0", "MEMORY_DELTA": "0"}
+
+
+def test_later_messages_are_not_looked_up(tmp_path: Path) -> None:
+    hook = _PromptHook(tmp_path)
+    assert hook.submit("Port the importer to the new schema").startswith(_FIRST_MESSAGE_HEADER)
+
+    assert hook.submit("Now add a test for the empty file case") == ""
+    assert len(hook.searches()) == 1
+
+    # A correction later in the session still gets the correction search, as before.
+    assert hook.submit("Actually, that is the wrong importer.").startswith("# Correction-signal auto-search")
+    assert len(hook.searches()) == 2
+
+
+def test_a_message_without_words_is_not_the_first_message(tmp_path: Path) -> None:
+    hook = _PromptHook(tmp_path)
+
+    assert hook.submit("") == ""
+    assert hook.submit("  \n\t ") == ""
+    assert hook.searches() == []
+
+    assert hook.submit("Port the importer to the new schema").startswith(_FIRST_MESSAGE_HEADER)
+
+
+def test_without_a_session_id_there_is_no_first_message(tmp_path: Path) -> None:
+    """Nothing tells one message of an unnamed session from the next, so none is looked up."""
+    hook = _PromptHook(tmp_path)
+
+    assert hook.submit("Port the importer to the new schema", session_id=None) == ""
+    assert hook.searches() == []
+
+
+def test_a_scheduled_task_prompt_is_not_looked_up(tmp_path: Path) -> None:
+    """A routine's standing prompt is the same on every run: the lookup would add ten
+    seconds to each run to return the same rows, and count them as read each time."""
+    hook = _PromptHook(tmp_path)
+
+    assert hook.submit(
+        "<system-reminder>\nINJECTED CONTEXT\n</system-reminder>\n"
+        '<scheduled-task name="nightly-triage">\nTriage the open issues and label them.\n</scheduled-task>'
+    ) == ""
+    # Nor does anything that follows in that session count as its first message.
+    assert hook.submit("Triage the open issues and label them.") == ""
+    assert hook.searches() == []
+
+
+def test_a_first_message_that_reads_like_a_correction_gets_one_lookup(tmp_path: Path) -> None:
+    hook = _PromptHook(tmp_path)
+
+    context = hook.submit("Actually, port the importer to the new schema.")
+
+    assert context.startswith(_FIRST_MESSAGE_HEADER)
+    assert len(hook.searches()) == 1
+    state = json.loads((hook.hooks / "state" / "memory-discipline-session-65.json").read_text(encoding="utf-8"))
+    assert state["correction_seen"] is True
+
+
+# ---------------------------------------------------------------------------
 # Project scope resolution (issue #38). The server matches project_dir by exact
 # path, so every checkout of a repository must resolve to its main checkout.
 # ---------------------------------------------------------------------------
