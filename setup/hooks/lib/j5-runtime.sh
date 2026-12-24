@@ -91,6 +91,27 @@ j5_project_cwd() {
     printf '%s' "$session_dir"
 }
 
+# What a checkout on a topic branch is working on, as text for a recall query:
+# the branch name, then the subjects of its last few commits. Merge commits are
+# left out because their subjects describe the merge, not the work. Prints
+# nothing on the default branch, on a detached HEAD and outside a repository:
+# none of those says what the session is about to do.
+j5_topic_branch_context() {
+    local dir="$1" branch default subjects
+    branch="$(j5_git -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null)" || return 0
+    # The two conventional default names are settled without another git call:
+    # each one costs a process start, which is slow on Windows (issue #42).
+    case "$branch" in
+        "" | main | master) return 0 ;;
+    esac
+    # origin/HEAD names the default branch of a clone that calls it something else.
+    default="$(j5_git -C "$dir" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)"
+    [ "$branch" = "${default#origin/}" ] && return 0
+    subjects="$(j5_git -C "$dir" log -n 3 --no-merges --format=%s 2>/dev/null)"
+    subjects=${subjects//$'\n'/ }
+    printf '%s' "$branch${subjects:+ $subjects}"
+}
+
 j5_state_dir() {
     mkdir -p "$J5_STATE_DIR" 2>/dev/null
     printf '%s' "$J5_STATE_DIR"

@@ -4,7 +4,11 @@
 #
 # Behavior:
 #   - Queries johnny-five for: the latest session-state memory, top lessons,
-#     user preferences, recent project memories (all scoped to current project_dir).
+#     user preferences, top project memories (all scoped to current project_dir).
+#   - Ranks them against the work in hand: the opening of that session-state,
+#     else the topic branch and its last commit subjects, else no query text.
+#   - Leaves older session checkpoints out of the sections; the newest one is
+#     already printed in full.
 #   - Formats them into a Markdown block.
 #   - Emits as hookSpecificOutput.additionalContext so Claude sees it as
 #     part of session-start context — no tool call required from the model.
@@ -37,12 +41,17 @@ if [ -n "$SESSION_ROOT" ] && [ "$OWN_GIT_DIR" != "$COMMON_GIT_DIR" ]; then
   export NB_SESSION_ROOT="$SESSION_ROOT"
 fi
 
+# The recall query falls back to this when the scope has no session-state. It
+# comes from the session's own checkout: the branch belongs to the worktree,
+# not to the main checkout that names the scope.
+export NB_BRANCH_CONTEXT="$(j5_topic_branch_context "$(j5_session_cwd "$PAYLOAD_CWD")")"
+
 if ! j5_require_canonical_container; then
   j5_emit_context "SessionStart" "session-start-recall: $J5_CONTAINER_DIAGNOSTIC. Restore the canonical SSE service, then start a fresh task to reload MCP tools."
   exit 0
 fi
 
-output="$(docker exec -i -e NB_CWD -e NB_SESSION_ROOT johnny-five python <<'PYEOF' 2>/dev/null
+output="$(docker exec -i -e NB_CWD -e NB_SESSION_ROOT -e NB_BRANCH_CONTEXT johnny-five python <<'PYEOF' 2>/dev/null
 import asyncio, json, os, sys
 from datetime import datetime, timezone
 
@@ -55,37 +64,45 @@ def emit(context_str):
     }))
     sys.stdout.flush()
 
+# The opening of a session-state names the work; the step-by-step detail after
+# it dilutes the match. Replayed for issue #60, a head of 800 characters or
+# more brought back more stale memories on the scopes with recent work.
+QUERY_HEAD_CHARS = 300
+
+def query_head(text):
+    words = ' '.join((text or '').split())
+    if len(words) <= QUERY_HEAD_CHARS:
+        return words
+    return words[:QUERY_HEAD_CHARS].rsplit(' ', 1)[0]
+
+# A `project` row with one of these tags is a session checkpoint. The newest
+# is printed in full under "Last session-state"; the others are older versions
+# of the same thing, and they are what a session-state query matches best, so
+# they stay out of the sections (issue #63). The set mirrors
+# claude_memory.db.queries.SESSION_STATE_TAGS; it is spelled out because this
+# hook also runs against servers that predate that name.
+CHECKPOINT_TAGS = frozenset(('session-state', 'precompact', 'kind:session-state'))
+
+# The sections print 11 rows at most. Recall is asked for more because the
+# checkpoints it returns are skipped and the rest arrive in no fixed mix of
+# types. Replayed for issue #63, checkpoints took up to 26 of 40 rows, and 40
+# was the smallest count tried that still filled every section. Every row
+# returned counts as an access, shown or not (issue #61).
+RECALL_ROWS = 40
+
 async def main():
     cwd = os.environ.get('NB_CWD', '') or ''
     session_root = os.environ.get('NB_SESSION_ROOT', '') or ''
+    branch_context = os.environ.get('NB_BRANCH_CONTEXT', '') or ''
     try:
         from claude_memory.mcp import tools
     except Exception as e:
         emit(f"session-start-recall: could not import claude_memory ({e}). Call memory_recall manually if needed.")
         return
 
-    initial_context = 'session start resume context'
-    if cwd:
-        from claude_memory.scope import project_dir_basename
-        initial_context += ' ' + project_dir_basename(cwd)
-
-    try:
-        result = await tools.tool_memory_recall(
-            project_dir=cwd,
-            initial_context=initial_context,
-            top_k=15,
-        )
-    except Exception as e:
-        emit(f"session-start-recall: memory_recall failed ({e}). Call it manually with project_dir='{cwd}'.")
-        return
-
-    results = result.get('results') or []
-    if not results:
-        emit(f"session-start-recall: johnny-five reachable but no memories for project_dir={cwd!r} yet. Store insights as you learn them.")
-        return
-
     # Resume block: direct lookup of the newest session-state, independent of
-    # recall ranking. state is one of found / none / unavailable / error.
+    # recall ranking. state is one of found / none / unavailable / error. It
+    # runs before recall because its opening is also the recall query.
     session_state = None
     state = 'none'
     state_detail = ''
@@ -113,7 +130,36 @@ async def main():
         state = 'error'
         state_detail = str(e)
 
-    # Categorise top memories by role.
+    # Recall query: what the session is about to work on, from the first of
+    # these that exists. (1) The opening of the newest session-state. (2) On a
+    # topic branch, its name and last commit subjects. (3) Nothing, which
+    # loads the always-load set only. A fixed phrase here described the hook
+    # instead, so it matched memories about sessions, the same ones at every
+    # start (issue #60).
+    initial_context = ''
+    if session_state is not None:
+        initial_context = query_head(session_state.get('content'))
+    if not initial_context:
+        initial_context = query_head(branch_context)
+
+    try:
+        result = await tools.tool_memory_recall(
+            project_dir=cwd,
+            initial_context=initial_context,
+            top_k=RECALL_ROWS,
+        )
+    except Exception as e:
+        emit(f"session-start-recall: memory_recall failed ({e}). Call it manually with project_dir='{cwd}'.")
+        return
+
+    results = result.get('results') or []
+    if not results:
+        emit(f"session-start-recall: johnny-five reachable but no memories for project_dir={cwd!r} yet. Store insights as you learn them.")
+        return
+
+    # Categorise top memories by role. Only a `project` row can be a
+    # checkpoint: durable lessons and preferences carry the same tags and
+    # are never skipped for them.
     lessons = []
     preferences = []
     projects = []
@@ -126,11 +172,12 @@ async def main():
             lessons.append(r)
         elif t in ('user', 'feedback') and len(preferences) < 3:
             preferences.append(r)
-        elif t == 'project' and len(projects) < 3:
+        elif t == 'project' and len(projects) < 3 and not CHECKPOINT_TAGS.intersection(tags):
             projects.append(r)
 
     lines = ["# Resume Context (auto-recalled by session-start-recall hook)", ""]
-    lines.append(f"Scoped to `project_dir={cwd}`. {len(results)} memories loaded.")
+    shown = len(projects) + len(lessons) + len(preferences)
+    lines.append(f"Scoped to `project_dir={cwd}`. {shown} memories shown below, of {len(results)} recalled.")
     if session_root:
         lines.append(f"This session runs in the git worktree `{session_root}`, which shares this project's memories; pass the project_dir above on manual memory calls.")
 
@@ -171,7 +218,8 @@ async def main():
 
     if projects:
         lines.append("")
-        lines.append("## Recent project memories")
+        # Ranked by relevance to the recall query; nothing orders them by date.
+        lines.append("## Top project memories")
         for p in projects:
             preview = (p.get('content') or '')[:240].replace('\n', ' ').strip()
             lines.append(f"- {preview}")
