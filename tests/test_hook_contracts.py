@@ -1077,3 +1077,297 @@ def test_known_siblings_match_the_compose_services() -> None:
 
     assert "johnny-five" in services
     assert services - {"johnny-five"} == runtime_siblings == installer_siblings
+
+
+# ---------------------------------------------------------------------------
+# Helper isolation (issue #69). The shell hooks call small Python helpers, and
+# they run inside the session's project. `python -c` puts the current folder
+# first on the import path, so a file there named like a standard module would
+# be imported in place of the real one, and run.
+# ---------------------------------------------------------------------------
+
+_STAND_IN_MODULE = "open(__file__ + '.ran', 'w').close()\nraise ImportError('planted module')\n"
+
+_DOCKER_ANSWERS_EVERY_EXEC = r'''
+docker() {
+    if [ "$1" = "ps" ]; then
+        printf '%s\n' $J5_TEST_CONTAINERS
+        return 0
+    fi
+    if [ "$1" = "exec" ]; then
+        cat >/dev/null
+        printf '%s' '{"hookSpecificOutput":{"hookEventName":"Stub","additionalContext":"container reached"}}'
+        return 0
+    fi
+    return 1
+}
+export -f docker
+"$1"
+'''
+
+
+class _HooksInAPlantedProject:
+    """The shell hooks deployed to a temporary home, run inside a project that plants `json.py`."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.hooks = tmp_path / "home" / "hooks"
+        shutil.copytree(HOOKS_DIR, self.hooks)
+        self.project = tmp_path / "project"
+        self.project.mkdir()
+        (self.project / "json.py").write_text(_STAND_IN_MODULE, encoding="utf-8")
+
+    def planted_module_ran(self) -> bool:
+        return (self.project / "json.py.ran").exists()
+
+    def run(self, hook_name: str, payload: dict[str, Any], containers: str = "johnny-five") -> str:
+        result = subprocess.run(
+            [_bash_executable(), "-c", _DOCKER_ANSWERS_EVERY_EXEC, "j5-test", _git_bash_path(self.hooks / hook_name)],
+            input=json.dumps(payload | {"cwd": str(self.project)}),
+            cwd=self.project,
+            env=_clean_env({"J5_TEST_CONTAINERS": containers, "GIT_CEILING_DIRECTORIES": str(self.project.parent)}),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            check=False,
+            timeout=90,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+
+def _context(stdout: str) -> str:
+    return json.loads(stdout)["hookSpecificOutput"]["additionalContext"]
+
+
+def test_session_start_does_not_import_modules_from_the_project(tmp_path: Path) -> None:
+    hooks = _HooksInAPlantedProject(tmp_path)
+
+    stdout = hooks.run("session-start-recall.sh", {"session_id": "s-69", "hook_event_name": "SessionStart", "source": "startup"})
+
+    assert not hooks.planted_module_ran()
+    assert _context(stdout) == "container reached"
+
+
+def test_a_hook_reporting_a_missing_container_does_not_import_modules_from_the_project(tmp_path: Path) -> None:
+    hooks = _HooksInAPlantedProject(tmp_path)
+
+    stdout = hooks.run(
+        "session-start-recall.sh",
+        {"session_id": "s-69", "hook_event_name": "SessionStart", "source": "startup"},
+        containers="",
+    )
+
+    assert not hooks.planted_module_ran()
+    assert "canonical johnny-five container is not running" in _context(stdout)
+
+
+def test_the_correction_hook_does_not_import_modules_from_the_project(tmp_path: Path) -> None:
+    hooks = _HooksInAPlantedProject(tmp_path)
+
+    stdout = hooks.run(
+        "user-prompt-correction.sh",
+        {"session_id": "s-69", "hook_event_name": "UserPromptSubmit", "prompt": "Actually, that is wrong."},
+    )
+
+    assert not hooks.planted_module_ran()
+    assert _context(stdout) == "container reached"
+    state = json.loads((hooks.hooks / "state" / "memory-discipline-s-69.json").read_text(encoding="utf-8"))
+    assert state["correction_seen"] is True
+
+
+def test_the_pre_tool_hook_does_not_import_modules_from_the_project(tmp_path: Path) -> None:
+    hooks = _HooksInAPlantedProject(tmp_path)
+    payload = {
+        "session_id": "s-69",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "docker compose up -d"},
+    }
+
+    first = hooks.run("memory-context-inject.sh", payload)
+    # The same trigger again within its cache window is skipped. That only
+    # happens when the helper that reads the cache worked.
+    second = hooks.run("memory-context-inject.sh", payload)
+
+    assert not hooks.planted_module_ran()
+    assert _context(first) == "container reached"
+    assert second == ""
+
+
+def test_precompact_does_not_import_modules_from_the_project(tmp_path: Path) -> None:
+    hooks = _HooksInAPlantedProject(tmp_path)
+
+    stdout = hooks.run("precompact-enforce.sh", {"session_id": "s-69", "hook_event_name": "PreCompact", "trigger": "manual"})
+
+    assert not hooks.planted_module_ran()
+    assert _context(stdout) == "container reached"
+
+
+@pytest.mark.parametrize(
+    "python_settings",
+    [
+        {},
+        {"PYTHONUTF8": "1"},
+        {"PYTHONUTF8": "0", "PYTHONIOENCODING": "latin-1"},
+        {"PYTHONIOENCODING": "ascii"},
+    ],
+    ids=["neither-set", "utf8-mode", "utf8-mode-off-latin-1", "ascii"],
+)
+def test_payload_fields_keep_non_ascii_text_whatever_the_python_settings(
+    tmp_path: Path, python_settings: dict[str, str]
+) -> None:
+    """The helper ignores the PYTHON* variables now, so it must not depend on them to read UTF-8."""
+    prompt = "Ça marche “déjà” — 日本語 ✓"
+    folder = "/proyectos/señal-東京"
+    # Start from an environment with neither variable, so "neither-set" means
+    # that even when the machine running the tests has one of them.
+    env = {key: value for key, value in _clean_env().items() if key not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+    result = subprocess.run(
+        [
+            _bash_executable(),
+            "-c",
+            f'source "{_git_bash_path(HOOKS_DIR / "lib" / "j5-runtime.sh")}"\nj5_load_payload\nj5_payload_fields prompt cwd session_id',
+        ],
+        input=json.dumps({"prompt": prompt, "cwd": folder, "session_id": "s-69"}, ensure_ascii=False).encode("utf-8"),
+        cwd=tmp_path,
+        env=env | python_settings,
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+
+    assert result.stdout.decode("utf-8").rstrip("\r\n") == f"{prompt}\x1f{folder}\x1fs-69"
+
+
+@pytest.mark.parametrize("script", sorted(HOOKS_DIR.rglob("*.sh")), ids=lambda path: path.name)
+def test_every_host_side_python_helper_runs_isolated(script: Path) -> None:
+    """A helper added later must not bring the exposure back."""
+    for number, line in enumerate(script.read_text(encoding="utf-8").splitlines(), start=1):
+        if "docker exec" in line or line.lstrip().startswith("#"):
+            continue  # runs in the container's own folder, or is not code
+        for call in re.finditer(r"\bpython3?\b([^|;&]*?)\s-c\b", line):
+            assert "-I" in call.group(1).split(), f"{script.name}:{number} starts python -c without -I"
+
+
+# ---------------------------------------------------------------------------
+# Hooks ask the running memory server (issue #68). End to end: bash sends the
+# shared prelude and the hook's own script to `docker exec`, which a stub runs
+# on the host against a stand-in engine. A stand-in server answers on loopback.
+# ---------------------------------------------------------------------------
+
+_SLOW_ENGINE = '''
+import json, os
+
+async def tool_memory_search(**kwargs):
+    with open(os.environ["J5_TEST_IN_PROCESS_LOG"], "a", encoding="utf-8") as log:
+        log.write(json.dumps(kwargs) + "\\n")
+    return {"results": [{"id": "e1", "type": "lesson", "tags": [], "content": "FROM THE IN-PROCESS TOOL", "score": 0.9, "lexical_score": 0.5}]}
+'''
+
+_DOCKER_RUNS_WHAT_IT_IS_SENT = r'''
+docker() {
+    if [ "$1" = "ps" ]; then
+        printf 'johnny-five\n'
+        return 0
+    fi
+    if [ "$1" = "exec" ]; then
+        local forwarded=" "
+        while [ $# -gt 0 ]; do
+            if [ "$1" = "-e" ]; then
+                forwarded="$forwarded$2 "
+                shift
+            fi
+            shift
+        done
+        (
+            # Only what the hook forwards with -e reaches a real container.
+            for name in NB_CWD NB_QUERY J5_SERVER_URL; do
+                case "$forwarded" in *" $name "*) ;; *) unset "$name" ;; esac
+            done
+            PYTHONPATH="$J5_TEST_ENGINE" python -
+        )
+        return $?
+    fi
+    return 1
+}
+export -f docker
+"$1"
+'''
+
+
+def _run_correction_lookup(tmp_path: Path, server_url: str, *, library: bytes | None = None) -> tuple[str, list[dict[str, Any]]]:
+    """Run the correction hook end to end; return what it printed and the in-process tool calls."""
+    hooks = tmp_path / "home" / "hooks"
+    shutil.copytree(HOOKS_DIR, hooks)
+    if library is not None:
+        (hooks / "lib" / "j5-runtime.sh").write_bytes(library)
+    engine = tmp_path / "engine"
+    (engine / "claude_memory" / "mcp").mkdir(parents=True)
+    (engine / "claude_memory" / "__init__.py").write_text("", encoding="utf-8")
+    (engine / "claude_memory" / "mcp" / "__init__.py").write_text("", encoding="utf-8")
+    (engine / "claude_memory" / "mcp" / "tools.py").write_text(_SLOW_ENGINE, encoding="utf-8")
+    log = tmp_path / "in-process.jsonl"
+    project = tmp_path / "project"
+    project.mkdir()
+
+    result = subprocess.run(
+        [_bash_executable(), "-c", _DOCKER_RUNS_WHAT_IT_IS_SENT, "j5-test", _git_bash_path(hooks / "user-prompt-correction.sh")],
+        input=json.dumps({"session_id": "s-68", "cwd": str(project), "hook_event_name": "UserPromptSubmit", "prompt": "Actually, that is wrong."}),
+        cwd=project,
+        env=_clean_env({
+            "J5_TEST_ENGINE": str(engine),
+            "J5_TEST_IN_PROCESS_LOG": str(log),
+            "J5_SERVER_URL": server_url,
+            "GIT_CEILING_DIRECTORIES": str(tmp_path),
+        }),
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+        timeout=90,
+    )
+    assert result.returncode == 0, result.stderr
+    calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.is_file() else []
+    return json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"], calls
+
+
+def test_a_hook_lookup_reaches_the_running_server_end_to_end(tmp_path: Path) -> None:
+    from tests.hook_python import StubMemoryServer
+
+    with StubMemoryServer() as server:
+        server.results["memory_search"] = {"results": [
+            {"id": "s1", "type": "lesson", "tags": [], "content": "FROM THE RUNNING SERVER", "score": 0.9, "lexical_score": 0.5},
+        ]}
+        context, in_process_calls = _run_correction_lookup(tmp_path, server.url)
+
+    assert "FROM THE RUNNING SERVER" in context
+    assert [call["name"] for call in server.calls] == ["memory_search"]
+    assert in_process_calls == []
+
+
+def test_a_hook_falls_back_to_the_in_process_tool_end_to_end(tmp_path: Path) -> None:
+    from tests.hook_python import StubMemoryServer
+
+    with StubMemoryServer() as server:
+        server.mode = "http-500"
+        context, in_process_calls = _run_correction_lookup(tmp_path, server.url)
+
+    assert "FROM THE IN-PROCESS TOOL" in context
+    assert len(in_process_calls) == 1
+
+
+def test_a_hook_with_an_older_runtime_library_still_looks_up(tmp_path: Path) -> None:
+    """Installed copies fall behind; a new hook beside an old library must not break."""
+    from tests.hook_python import StubMemoryServer
+
+    current = (HOOKS_DIR / "lib" / "j5-runtime.sh").read_text(encoding="utf-8")
+    start = current.index("IFS= read -r -d '' J5_SERVER_TOOL_PY <<'J5PY'")
+    older = current[:start] + current[current.index("\nJ5PY\n", start) + len("\nJ5PY\n"):]
+    assert "J5_SERVER_TOOL_PY <<" not in older
+
+    with StubMemoryServer() as server:
+        context, in_process_calls = _run_correction_lookup(tmp_path, server.url, library=older.encode("utf-8"))
+
+    assert "FROM THE IN-PROCESS TOOL" in context
+    assert len(in_process_calls) == 1
+    assert server.calls == []

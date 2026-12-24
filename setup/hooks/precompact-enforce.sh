@@ -40,7 +40,11 @@ fi
 
 # Ask johnny-five: do we already have a recent session-state? If not, write a floor.
 # Python inside the container always emits valid JSON on stdout (try/except-wrapped).
-output="$(docker exec -i -e NB_CWD -e NB_SESSION_CWD -e NB_SID -e NB_BRANCH -e NB_RECENT johnny-five python <<'PYEOF' 2>/dev/null
+# With a runtime library that predates the server path, call the tool in this
+# process as before.
+: "${J5_SERVER_TOOL_PY:=async def j5_tool(name, arguments, in_process): return await in_process(**arguments)}"
+
+IFS= read -r -d '' HOOK_PY <<'PYEOF'
 import asyncio, json, os, sys
 from datetime import datetime, timedelta, timezone
 
@@ -63,10 +67,10 @@ async def main():
     # Check for a session-state memory stored in the last 120 seconds
     recent_save_found = False
     try:
-        recall = await tools.tool_memory_recall(
-            project_dir=cwd,
-            initial_context='session-state precompact',
-            top_k=10,
+        recall = await j5_tool(
+            "memory_recall",
+            {"project_dir": cwd, "initial_context": 'session-state precompact', "top_k": 10},
+            tools.tool_memory_recall,
         )
         now = datetime.now(timezone.utc)
         for r in recall.get('results', []) or []:
@@ -110,14 +114,18 @@ async def main():
         "written_at_utc": datetime.now(timezone.utc).isoformat(),
     }
     try:
-        await tools.tool_memory_store(
-            content=json.dumps(floor, indent=2),
-            type='project',
-            tags=['session-state', 'precompact', 'mechanical-floor'],
-            importance=7.0,
-            project_dir=cwd,
-            source_session=sid,
-            metadata={"floor": True, "branch": branch},
+        await j5_tool(
+            "memory_store",
+            {
+                "content": json.dumps(floor, indent=2),
+                "type": 'project',
+                "tags": ['session-state', 'precompact', 'mechanical-floor'],
+                "importance": 7.0,
+                "project_dir": cwd,
+                "source_session": sid,
+                "metadata": {"floor": True, "branch": branch},
+            },
+            tools.tool_memory_store,
         )
         emit({
             "continue": True,
@@ -137,7 +145,9 @@ async def main():
 
 asyncio.run(main())
 PYEOF
-)"
+
+output="$(docker exec -i -e NB_CWD -e NB_SESSION_CWD -e NB_SID -e NB_BRANCH -e NB_RECENT -e J5_SERVER_URL johnny-five python - <<< "$J5_SERVER_TOOL_PY
+$HOOK_PY" 2>/dev/null)"
 
 exit_code=$?
 

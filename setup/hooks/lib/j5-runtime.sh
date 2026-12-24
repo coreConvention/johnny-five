@@ -13,16 +13,78 @@ J5_CONTAINER_DIAGNOSTIC=""
 # docker-compose.yml; tests/test_hook_contracts.py enforces that.
 J5_KNOWN_SIBLINGS="johnny-five-dashboard"
 
+# Python that every hook puts in front of the script it pipes into the
+# container. It gives that script j5_tool(), which asks the memory server that
+# is already running there, on the container's own loopback address. The server
+# has the embedding model loaded; a tool called in the hook's own process has to
+# load it first, which took 6 to 7 seconds on every lookup (issue #68). When the
+# server cannot be asked, for any reason, j5_tool() calls the tool in-process as
+# the hooks did before, so a hook never goes silent over it.
+#
+# J5_SERVER_URL overrides the address, for a server on another port. Only a
+# loopback address is ever used: memory text does not leave the machine through
+# a hook, whatever the variable says.
+IFS= read -r -d '' J5_SERVER_TOOL_PY <<'J5PY'
+import json as _j5_json, os as _j5_os
+import urllib.parse as _j5_urlparse, urllib.request as _j5_urlrequest
+
+def _j5_ask_server(name, arguments):
+    url = _j5_os.environ.get("J5_SERVER_URL") or "http://127.0.0.1:8787/mcp"
+    address = _j5_urlparse.urlsplit(url)
+    if address.scheme != "http" or address.hostname not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("not a loopback address")
+    request = _j5_urlrequest.Request(
+        url,
+        method="POST",
+        data=_j5_json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            # The server checks arguments against the tool's schema, where a
+            # value that is not given is absent, never null.
+            "params": {"name": name, "arguments": {k: v for k, v in arguments.items() if v is not None}},
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+    )
+    # No proxy: the request is for this machine.
+    opener = _j5_urlrequest.build_opener(_j5_urlrequest.ProxyHandler({}))
+    with opener.open(request, timeout=5) as response:
+        raw = response.read().decode("utf-8")
+    # The endpoint answers as plain JSON or as one server-sent event.
+    if not raw.lstrip().startswith("{"):
+        raw = "\n".join(line[5:].strip() for line in raw.splitlines() if line.startswith("data:"))
+    result = _j5_json.loads(raw)["result"]
+    if result.get("isError"):
+        raise RuntimeError("the server reported an error")
+    value = _j5_json.loads(result["content"][0]["text"])
+    # The server answers a failed tool with {"error": ...} in place of a result.
+    if isinstance(value, dict) and "error" in value:
+        raise RuntimeError(str(value["error"]))
+    return value
+
+async def j5_tool(name, arguments, in_process):
+    """The result of tool `name`: from the running server, else from `in_process`."""
+    try:
+        return _j5_ask_server(name, arguments)
+    except Exception:
+        return await in_process(**arguments)
+J5PY
+
 j5_load_payload() {
     J5_PAYLOAD="$(cat)"
 }
 
+# Host-side Python helpers run with -I. The hooks run inside the session's
+# project, and without it Python puts that folder first on its import path, so
+# a file there named like a standard module would be imported in place of the
+# real one (issue #69). -I also ignores the PYTHON* variables, so a helper that
+# handles text reads and writes bytes as UTF-8 itself.
 j5_payload_fields() {
-    printf '%s' "$J5_PAYLOAD" | python -c '
+    printf '%s' "$J5_PAYLOAD" | python -I -c '
 import json, sys
 
 try:
-    payload = json.load(sys.stdin)
+    payload = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
     values = []
     for field in sys.argv[1:]:
         value = payload
@@ -31,9 +93,9 @@ try:
         if isinstance(value, (dict, list)):
             value = json.dumps(value, separators=(",", ":"))
         values.append(str(value or ""))
-    print("\x1f".join(values))
+    sys.stdout.buffer.write(("\x1f".join(values) + "\n").encode("utf-8", "replace"))
 except Exception:
-    print("")
+    sys.stdout.buffer.write(b"\n")
 ' "$@" 2>/dev/null
 }
 
@@ -142,7 +204,7 @@ j5_require_canonical_container() {
 }
 
 j5_emit_context() {
-    python -c '
+    python -I -c '
 import json, sys
 print(json.dumps({
     "hookSpecificOutput": {

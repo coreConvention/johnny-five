@@ -106,6 +106,14 @@ Two command-type hooks bridge into johnny-five via `docker exec` (no new transpo
 - `precompact-enforce.sh` runs on `PreCompact` after the prompt-type hook. It queries johnny-five for a recent `session-state` memory scoped to the current project. If found (model complied), it emits `{"continue": true}`. If not, it *writes a mechanical floor* itself — branch name, cwd, `git status --porcelain`, session id — with tags `[session-state, precompact, mechanical-floor]`, importance 7. The branch, cwd and status come from the session's own checkout, so a floor written in a git worktree names that worktree. Compaction always proceeds; there is always something to resume from.
 - `session-start-recall.sh` runs on `SessionStart`. It calls `memory_recall` scoped to the project directory (see [How hooks choose `project_dir`](#how-hooks-choose-project_dir)), formats the top results as a Markdown `# Resume Context` block, and emits `hookSpecificOutput.additionalContext`. The recall is ranked against the work in hand, taken from the first of these that exists: the opening of the project's newest session-state; on a topic branch, the branch name and the subjects of its last three non-merge commits; otherwise no query text, which loads the always-load memories only. Older session checkpoints (`project` memories tagged `session-state`, `kind:session-state` or `precompact`) are left out of the three sections, because the newest one is already printed in full; the hook asks recall for 40 rows so the sections still fill.
 
+### How a hook lookup reaches the server
+
+A hook pipes a short Python script into the canonical container with `docker exec`. That script asks the memory server already running there, over its Streamable HTTP endpoint on the container's own loopback address (`http://127.0.0.1:8787/mcp`). The server has the embedding model loaded, so a lookup takes about a second.
+
+If the server cannot be asked, for any reason, the script calls the same tool in its own process instead. That is what every lookup did before: it loads the model first, which takes 6 to 7 seconds, and then prints the same result. A hook never goes silent because the server call failed.
+
+Set `J5_SERVER_URL` if the server inside the container listens on another port. Only a loopback address is ever used; anything else is ignored and the script falls back.
+
 ### How hooks choose `project_dir`
 
 Johnny-Five keeps a project memory only for requests with the same `project_dir`, compared as a path (case and slash style fold on Windows). Every checkout of a repository must therefore send the same directory. All hooks resolve it through `j5_project_cwd` in [`setup/hooks/lib/j5-runtime.sh`](../setup/hooks/lib/j5-runtime.sh), in this order:
@@ -147,7 +155,7 @@ Repositories whose git directory is not a `.git` folder in the main checkout (ba
 
 - No more "the previous session compacted and I lost my context" — the resume block is always injected.
 - No more wondering if the model remembered to save — the mechanical floor is a safety net.
-- Zero new johnny-five server dependencies. `docker exec` reaches into the running container and calls the MCP tool functions directly.
+- Zero new johnny-five server dependencies. `docker exec` reaches into the running container and asks the server there, or calls the MCP tool functions directly if it cannot.
 
 ### Container naming
 
@@ -474,9 +482,14 @@ Hook output says the container is reachable but `memory_recall` returned empty f
 
 This means the command-type hook fires before the prompt-type hook's response is captured. That's a Claude Code event-ordering detail and out of johnny-five's control. The mechanical floor is harmless — it just means model-authored summaries are rare until/unless the event order flips. If you find the mechanical floor insufficient, manually call `memory_store` with tags `[session-state, precompact]` a few seconds before you expect compaction.
 
-### Hook scripts run slowly (~10s the first time)
+### Hook lookups run slowly
 
-Cold-start: sentence-transformers lazy-loads the 384-dim model on the first `memory_recall` after the container starts. Subsequent calls are <1s. If the container is frequently recreated (e.g. in CI), pre-download the model by running `docker exec johnny-five python -c "from claude_memory.embeddings.encoder import get_encoder; get_encoder('all-MiniLM-L6-v2').encode('warmup')"` at container start.
+A lookup that reaches the running server takes about a second. Two things make one slow:
+
+- **Cold start.** The server lazy-loads the 384-dim model on its first search after the container starts, so the first lookup takes several seconds longer. If the container is frequently recreated (e.g. in CI), pre-download the model by running the command below at container start.
+- **The fallback.** When the hook cannot ask the server it loads the model in its own process, on every lookup. Check that the server answers inside the container: `docker exec johnny-five python -c "import urllib.request as u; print(u.urlopen(u.Request('http://127.0.0.1:8787/mcp', data=b'{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}', headers={'Content-Type':'application/json','Accept':'application/json, text/event-stream'})).status)"` should print `200`. If the server listens on another port, set `J5_SERVER_URL`.
+
+Pre-download: `docker exec johnny-five python -c "from claude_memory.embeddings.encoder import get_encoder; get_encoder('all-MiniLM-L6-v2').encode('warmup')"` at container start.
 
 ### "Module 'vec0' not found" when inspecting the DB with `sqlite3`
 

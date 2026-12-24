@@ -114,7 +114,7 @@ TTL_SEC=300  # 5 minutes — long enough to suppress consecutive edits, short
 NOW=$(date +%s)
 
 if [ -f "$CACHE_FILE" ]; then
-    last_seen=$(python -c "
+    last_seen=$(python -I -c "
 import json, sys
 try:
     with open(sys.argv[1]) as f:
@@ -133,7 +133,7 @@ except Exception:
 fi
 
 # Update cache (best-effort)
-python -c "
+python -I -c "
 import json, sys, os
 path = sys.argv[1]
 key = sys.argv[2]
@@ -164,7 +164,11 @@ export NB_CWD="$CWD"
 export NB_QUERY="$QUERY"
 export NB_KEY="$KEY"
 
-output="$(docker exec -i -e NB_CWD -e NB_QUERY -e NB_KEY johnny-five python - <<'PYEOF' 2>/dev/null
+# With a runtime library that predates the server path, call the tool in this
+# process as before.
+: "${J5_SERVER_TOOL_PY:=async def j5_tool(name, arguments, in_process): return await in_process(**arguments)}"
+
+IFS= read -r -d '' HOOK_PY <<'PYEOF'
 import asyncio, json, os, sys
 
 def emit(context_str):
@@ -186,11 +190,10 @@ async def main():
         return  # silent on import failure
 
     try:
-        result = await tool_memory_search(
-            query=query,
-            project_dir=cwd,
-            top_k=2,
-            token_budget=400,
+        result = await j5_tool(
+            "memory_search",
+            {"query": query, "project_dir": cwd, "top_k": 2, "token_budget": 400},
+            tool_memory_search,
         )
     except Exception:
         return  # silent on search failure
@@ -218,7 +221,9 @@ async def main():
 
 asyncio.run(main())
 PYEOF
-)"
+
+output="$(docker exec -i -e NB_CWD -e NB_QUERY -e NB_KEY -e J5_SERVER_URL johnny-five python - <<< "$J5_SERVER_TOOL_PY
+$HOOK_PY" 2>/dev/null)"
 
 exit_code=$?
 

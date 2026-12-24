@@ -51,7 +51,11 @@ if ! j5_require_canonical_container; then
   exit 0
 fi
 
-output="$(docker exec -i -e NB_CWD -e NB_SESSION_ROOT -e NB_BRANCH_CONTEXT johnny-five python <<'PYEOF' 2>/dev/null
+# With a runtime library that predates the server path, call the tool in this
+# process as before.
+: "${J5_SERVER_TOOL_PY:=async def j5_tool(name, arguments, in_process): return await in_process(**arguments)}"
+
+IFS= read -r -d '' HOOK_PY <<'PYEOF'
 import asyncio, json, os, sys
 from datetime import datetime, timezone
 
@@ -143,10 +147,10 @@ async def main():
         initial_context = query_head(branch_context)
 
     try:
-        result = await tools.tool_memory_recall(
-            project_dir=cwd,
-            initial_context=initial_context,
-            top_k=RECALL_ROWS,
+        result = await j5_tool(
+            "memory_recall",
+            {"project_dir": cwd, "initial_context": initial_context, "top_k": RECALL_ROWS},
+            tools.tool_memory_recall,
         )
     except Exception as e:
         emit(f"session-start-recall: memory_recall failed ({e}). Call it manually with project_dir='{cwd}'.")
@@ -245,7 +249,9 @@ async def main():
 
 asyncio.run(main())
 PYEOF
-)"
+
+output="$(docker exec -i -e NB_CWD -e NB_SESSION_ROOT -e NB_BRANCH_CONTEXT -e J5_SERVER_URL johnny-five python - <<< "$J5_SERVER_TOOL_PY
+$HOOK_PY" 2>/dev/null)"
 
 exit_code=$?
 
