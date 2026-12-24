@@ -52,24 +52,24 @@ def emit(payload):
     sys.stdout.write(json.dumps(payload))
     sys.stdout.flush()
 
-def floor_is_stored(cwd, stamp):
-    """Whether the project's newest session-state is the floor this run made.
+def floor_is_stored(stamp):
+    """Whether the floor this run made is in the database.
 
-    Read straight from the database, the way the session-start hook reads it:
-    exact, with no model to load and nothing counted as read. `stamp` is this
-    run's written_at_utc, which no other floor carries, so a floor left by
-    another session of the project is not taken for this one.
+    Read straight from the database: exact, with no model to load and nothing
+    counted as read. `stamp` is this run's written_at_utc, which no other
+    memory carries, so a floor left by another session is not taken for this
+    one. Every row is looked at, live or archived, because a checkpoint that
+    another session stores a moment later archives this one.
     """
     from claude_memory.config import get_settings
-    from claude_memory.db import queries
     from claude_memory.db.connection import get_connection
     settings = get_settings()
     conn = get_connection(settings.resolve_db_path(), settings.embedding_dim)
     try:
-        row = queries.get_latest_session_state(conn, cwd)
+        found = conn.execute("SELECT 1 FROM memories WHERE instr(content, ?) > 0 LIMIT 1", (stamp,)).fetchone()
     finally:
         conn.close()
-    return row is not None and stamp in (row['content'] or '')
+    return found is not None
 
 async def main():
     cwd = os.environ.get('NB_CWD', '') or ''
@@ -153,12 +153,12 @@ async def main():
             # is written here whenever the look does not find it. That leaves
             # two ways to end with two floors, both of them cases where this
             # process cannot know better: the server's own write lands after
-            # the look, or the look itself cannot be made (an unreadable
-            # database, or a server package older than the reader it uses).
-            # The engine then keeps the newer floor live and archives the
-            # other, which is what it does with every repeated snapshot.
+            # the look, or the look itself cannot be made because the database
+            # cannot be read. The engine then keeps the newer floor live and
+            # archives the other, which is what it does with every repeated
+            # snapshot.
             try:
-                already = floor_is_stored(cwd, stamp)
+                already = floor_is_stored(stamp)
             except Exception:
                 already = False
             if not already:
