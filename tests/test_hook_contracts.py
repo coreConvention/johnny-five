@@ -1016,25 +1016,40 @@ def test_precompact_does_not_import_modules_from_the_project(tmp_path: Path) -> 
     assert _context(stdout) == "container reached"
 
 
-@pytest.mark.parametrize("utf8_mode", [None, "1"], ids=["default", "PYTHONUTF8"])
-def test_payload_fields_keep_non_ascii_text_whatever_the_python_settings(tmp_path: Path, utf8_mode: str | None) -> None:
+@pytest.mark.parametrize(
+    "python_settings",
+    [
+        {},
+        {"PYTHONUTF8": "1"},
+        {"PYTHONUTF8": "0", "PYTHONIOENCODING": "latin-1"},
+        {"PYTHONIOENCODING": "ascii"},
+    ],
+    ids=["neither-set", "utf8-mode", "utf8-mode-off-latin-1", "ascii"],
+)
+def test_payload_fields_keep_non_ascii_text_whatever_the_python_settings(
+    tmp_path: Path, python_settings: dict[str, str]
+) -> None:
     """The helper ignores the PYTHON* variables now, so it must not depend on them to read UTF-8."""
     prompt = "Ça marche “déjà” — 日本語 ✓"
+    folder = "/proyectos/señal-東京"
+    # Start from an environment with neither variable, so "neither-set" means
+    # that even when the machine running the tests has one of them.
+    env = {key: value for key, value in _clean_env().items() if key not in ("PYTHONUTF8", "PYTHONIOENCODING")}
     result = subprocess.run(
         [
             _bash_executable(),
             "-c",
-            f'source "{_git_bash_path(HOOKS_DIR / "lib" / "j5-runtime.sh")}"\nj5_load_payload\nj5_payload_fields prompt session_id',
+            f'source "{_git_bash_path(HOOKS_DIR / "lib" / "j5-runtime.sh")}"\nj5_load_payload\nj5_payload_fields prompt cwd session_id',
         ],
-        input=json.dumps({"prompt": prompt, "session_id": "s-69"}, ensure_ascii=False).encode("utf-8"),
+        input=json.dumps({"prompt": prompt, "cwd": folder, "session_id": "s-69"}, ensure_ascii=False).encode("utf-8"),
         cwd=tmp_path,
-        env=_clean_env({"PYTHONUTF8": utf8_mode} if utf8_mode else None),
+        env=env | python_settings,
         capture_output=True,
         check=False,
         timeout=30,
     )
 
-    assert result.stdout.decode("utf-8").rstrip("\r\n") == f"{prompt}\x1fs-69"
+    assert result.stdout.decode("utf-8").rstrip("\r\n") == f"{prompt}\x1f{folder}\x1fs-69"
 
 
 @pytest.mark.parametrize("script", sorted(HOOKS_DIR.rglob("*.sh")), ids=lambda path: path.name)
