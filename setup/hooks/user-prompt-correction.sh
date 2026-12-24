@@ -91,7 +91,7 @@ export NB_QUERY="$(printf '%s' "$PROMPT" | head -c 300)"
 
 # With a runtime library that predates the server path, call the tool in this
 # process as before.
-: "${J5_SERVER_TOOL_PY:=async def j5_tool(name, arguments, in_process): return await in_process(**arguments)}"
+: "${J5_SERVER_TOOL_PY:=async def j5_tool(name, arguments, in_process, repeatable=True): return await in_process(**arguments)}"
 
 IFS= read -r -d '' HOOK_PY <<'PYEOF'
 import asyncio, json, os, sys

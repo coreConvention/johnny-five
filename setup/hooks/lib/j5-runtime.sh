@@ -19,37 +19,83 @@ J5_KNOWN_SIBLINGS="johnny-five-dashboard"
 # has the embedding model loaded; a tool called in the hook's own process has to
 # load it first, which took 6 to 7 seconds on every lookup (issue #68). When the
 # server cannot be asked, for any reason, j5_tool() calls the tool in-process as
-# the hooks did before, so a hook never goes silent over it.
+# the hooks did before, so a hook never goes silent over it. A write is the
+# exception: see j5_tool() below.
 #
 # J5_SERVER_URL overrides the address, for a server on another port. Only a
 # loopback address is ever used: memory text does not leave the machine through
 # a hook, whatever the variable says.
 IFS= read -r -d '' J5_SERVER_TOOL_PY <<'J5PY'
-import json as _j5_json, os as _j5_os
-import urllib.parse as _j5_urlparse, urllib.request as _j5_urlrequest
+import http.client as _j5_http, json as _j5_json, os as _j5_os, time as _j5_time
+import urllib.parse as _j5_urlparse
+
+# For the whole exchange, not for each read: an answer that trickles in must
+# not hold a hook for as long as it lasts.
+_J5_SERVER_SECONDS = 5.0
+_J5_ANSWER_LIMIT = 16 * 1024 * 1024
+# What a real result of each tool contains. Anything else is not a result,
+# however well-formed, and must not be taken for "nothing found".
+_J5_RESULT_KEY = {"memory_search": "results", "memory_recall": "results", "memory_store": "memory_id"}
+
+class _J5NotAsked(Exception):
+    """Nothing was sent to the server, so nothing can have happened there."""
 
 def _j5_ask_server(name, arguments):
-    url = _j5_os.environ.get("J5_SERVER_URL") or "http://127.0.0.1:8787/mcp"
-    address = _j5_urlparse.urlsplit(url)
+    address = _j5_urlparse.urlsplit(_j5_os.environ.get("J5_SERVER_URL") or "http://127.0.0.1:8787/mcp")
     if address.scheme != "http" or address.hostname not in ("127.0.0.1", "localhost", "::1"):
-        raise ValueError("not a loopback address")
-    request = _j5_urlrequest.Request(
-        url,
-        method="POST",
-        data=_j5_json.dumps({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            # The server checks arguments against the tool's schema, where a
-            # value that is not given is absent, never null.
-            "params": {"name": name, "arguments": {k: v for k, v in arguments.items() if v is not None}},
-        }).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
-    )
-    # No proxy: the request is for this machine.
-    opener = _j5_urlrequest.build_opener(_j5_urlrequest.ProxyHandler({}))
-    with opener.open(request, timeout=5) as response:
-        raw = response.read().decode("utf-8")
+        raise _J5NotAsked("not a loopback address")
+    try:
+        port = address.port or 80
+    except ValueError:
+        raise _J5NotAsked("not a usable port")
+    host = "127.0.0.1" if address.hostname == "localhost" else address.hostname
+    deadline = _j5_time.monotonic() + _J5_SERVER_SECONDS
+    # A plain connection to this host and port. It follows no redirect and
+    # uses no proxy, so the request cannot end up anywhere else.
+    connection = _j5_http.HTTPConnection(host, port, timeout=_J5_SERVER_SECONDS)
+    try:
+        try:
+            connection.connect()
+        except OSError as error:
+            raise _J5NotAsked(str(error))
+        connection.request(
+            "POST",
+            address.path or "/",
+            body=_j5_json.dumps({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                # The server checks arguments against the tool's schema, where
+                # a value that is not given is absent, never null.
+                "params": {"name": name, "arguments": {k: v for k, v in arguments.items() if v is not None}},
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+        )
+        # Kept because the connection lets go of its socket once the answer
+        # says it is the last one on this connection, while reads still go
+        # through it.
+        sock = connection.sock
+        sock.settimeout(max(deadline - _j5_time.monotonic(), 0.001))
+        response = connection.getresponse()
+        if response.status != 200:
+            raise RuntimeError("HTTP %d" % response.status)
+        received = bytearray()
+        # The answer closes itself, and the socket with it, once it has been
+        # read to the end.
+        while not response.isclosed():
+            left = deadline - _j5_time.monotonic()
+            if left <= 0:
+                raise TimeoutError("the answer took too long")
+            sock.settimeout(left)
+            chunk = response.read1(65536)
+            if not chunk:
+                break
+            received += chunk
+            if len(received) > _J5_ANSWER_LIMIT:
+                raise RuntimeError("the answer is too large")
+    finally:
+        connection.close()
+    raw = received.decode("utf-8")
     # The endpoint answers as plain JSON or as one server-sent event.
     if not raw.lstrip().startswith("{"):
         raw = "\n".join(line[5:].strip() for line in raw.splitlines() if line.startswith("data:"))
@@ -58,16 +104,30 @@ def _j5_ask_server(name, arguments):
         raise RuntimeError("the server reported an error")
     value = _j5_json.loads(result["content"][0]["text"])
     # The server answers a failed tool with {"error": ...} in place of a result.
-    if isinstance(value, dict) and "error" in value:
-        raise RuntimeError(str(value["error"]))
+    if not isinstance(value, dict) or "error" in value:
+        raise RuntimeError("the tool failed: %r" % (value,))
+    key = _J5_RESULT_KEY.get(name)
+    if key is not None and (key not in value or (key == "results" and not isinstance(value[key], list))):
+        raise RuntimeError("not a result of %s" % name)
     return value
 
-async def j5_tool(name, arguments, in_process):
-    """The result of tool `name`: from the running server, else from `in_process`."""
+async def j5_tool(name, arguments, in_process, repeatable=True):
+    """The result of tool `name`: from the running server, else from `in_process`.
+
+    A lookup can always be made again, so any failure on the server path ends
+    in the in-process call. A write (`repeatable=False`) is made in-process
+    only when the server was never sent it. Once it has been sent, nobody
+    knows whether the server acted, and the failure is raised for the caller
+    to settle.
+    """
     try:
         return _j5_ask_server(name, arguments)
-    except Exception:
-        return await in_process(**arguments)
+    except _J5NotAsked:
+        pass
+    except Exception as error:
+        if not repeatable:
+            raise RuntimeError("the memory server did not confirm %s (%s)" % (name, error))
+    return await in_process(**arguments)
 J5PY
 
 j5_load_payload() {

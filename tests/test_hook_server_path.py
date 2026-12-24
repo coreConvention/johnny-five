@@ -11,15 +11,18 @@ stand-in for the server and with the in-process tools replaced by recorders.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import socket
+import time
+from datetime import datetime, timezone
 from typing import Any
 
 import pytest
 
 from claude_memory.mcp import tools
 
-from tests.hook_python import StubMemoryServer, hook_python, server_tool_prelude
+from tests.hook_python import ELSEWHERE, StubMemoryServer, hook_python, server_tool_prelude
 
 ROW: dict[str, Any] = {
     "id": "m1", "type": "lesson", "tags": [], "content": "FOUNDROW", "importance": 7.0,
@@ -47,6 +50,9 @@ class InProcessTools:
             return self.results[name]
         return call
 
+    def names(self) -> list[str]:
+        return [name for name, _ in self.calls]
+
 
 def _run(source: str, mp: pytest.MonkeyPatch, capsys: Any, env: dict[str, str]) -> str:
     for key, value in env.items():
@@ -54,6 +60,16 @@ def _run(source: str, mp: pytest.MonkeyPatch, capsys: Any, env: dict[str, str]) 
     capsys.readouterr()
     exec(compile(source, "hook-python", "exec"), {"__name__": "__main__"})
     return capsys.readouterr().out
+
+
+def _context(out: str) -> str:
+    return json.loads(out)["hookSpecificOutput"]["additionalContext"]
+
+
+def _closed_port() -> int:
+    with socket.socket() as probe:  # a loopback port nothing listens on
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
 @pytest.fixture()
@@ -70,6 +86,22 @@ def server():
 @pytest.fixture()
 def in_process(monkeypatch: pytest.MonkeyPatch) -> InProcessTools:
     return InProcessTools(monkeypatch)
+
+
+@pytest.fixture()
+def contacted(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every host a connection is opened to. Only loopback ones are let through."""
+    hosts: list[str] = []
+    real = socket.create_connection
+
+    def create_connection(address: Any, *args: Any, **kwargs: Any) -> Any:
+        hosts.append(address[0])
+        if address[0] not in ("127.0.0.1", "::1", "localhost"):
+            raise OSError("a test tried to leave the machine")
+        return real(address, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    return hosts
 
 
 # One row per hook block that looks memories up with a plain tool call. The
@@ -89,9 +121,10 @@ LOOKUPS: list[tuple[str, dict[str, str], str, dict[str, Any]]] = [
         {"query": "docker container lifecycle", "project_dir": "Z:/proj/app", "top_k": 2, "token_budget": 400},
     ),
 ]
+LOOKUP_IDS: list[str] = [row[0] for row in LOOKUPS]
 
 
-@pytest.mark.parametrize(("hook", "env", "tool", "arguments"), LOOKUPS, ids=[row[0] for row in LOOKUPS])
+@pytest.mark.parametrize(("hook", "env", "tool", "arguments"), LOOKUPS, ids=LOOKUP_IDS)
 def test_a_lookup_asks_the_running_server(
     hook: str, env: dict[str, str], tool: str, arguments: dict[str, Any],
     server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
@@ -100,10 +133,10 @@ def test_a_lookup_asks_the_running_server(
 
     assert server.calls == [{"name": tool, "arguments": arguments}]
     assert in_process.calls == []  # the model-loading path was not taken
-    assert "FOUNDROW" in json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert "FOUNDROW" in _context(out)
 
 
-@pytest.mark.parametrize(("hook", "env", "tool", "arguments"), LOOKUPS, ids=[row[0] for row in LOOKUPS])
+@pytest.mark.parametrize(("hook", "env", "tool", "arguments"), LOOKUPS, ids=LOOKUP_IDS)
 def test_a_lookup_prints_the_same_by_either_path(
     hook: str, env: dict[str, str], tool: str, arguments: dict[str, Any],
     server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
@@ -115,33 +148,31 @@ def test_a_lookup_prints_the_same_by_either_path(
     assert in_process.calls == [(tool, arguments)]
 
 
-@pytest.mark.parametrize("mode", ["http-500", "garbage", "tool-error"])
-def test_a_server_that_fails_falls_back_to_the_in_process_tool(
-    mode: str, server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
+@pytest.mark.parametrize(("hook", "env", "tool", "arguments"), LOOKUPS, ids=LOOKUP_IDS)
+@pytest.mark.parametrize("mode", ["http-500", "garbage", "tool-error", "null", "empty", "list"])
+def test_an_answer_that_is_not_a_result_falls_back_to_the_in_process_tool(
+    mode: str, hook: str, env: dict[str, str], tool: str, arguments: dict[str, Any],
+    server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
 ) -> None:
-    """A hook must not go silent because the server call failed."""
-    hook, env, tool, arguments = LOOKUPS[0]
+    """A hook must not go silent, or report nothing found, because the server answered badly."""
     server.mode = mode
 
     out: str = _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
 
     assert len(server.calls) == 1
     assert in_process.calls == [(tool, arguments)]
-    assert "FOUNDROW" in json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert "FOUNDROW" in _context(out)
 
 
 def test_a_server_that_is_not_there_falls_back_to_the_in_process_tool(
     in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
 ) -> None:
     hook, env, tool, arguments = LOOKUPS[0]
-    with socket.socket() as probe:  # a loopback port nothing listens on
-        probe.bind(("127.0.0.1", 0))
-        closed_port: int = probe.getsockname()[1]
 
-    out: str = _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": f"http://127.0.0.1:{closed_port}/mcp"})
+    out: str = _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": f"http://127.0.0.1:{_closed_port()}/mcp"})
 
     assert in_process.calls == [(tool, arguments)]
-    assert "FOUNDROW" in json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert "FOUNDROW" in _context(out)
 
 
 def test_the_server_answering_as_plain_json_is_understood(
@@ -153,22 +184,54 @@ def test_the_server_answering_as_plain_json_is_understood(
     out: str = _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
 
     assert in_process.calls == []
-    assert "FOUNDROW" in json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert "FOUNDROW" in _context(out)
 
 
-@pytest.mark.parametrize("address", ["http://192.0.2.7:8787/mcp", "http://memory.example.com/mcp", "not a url"])
+@pytest.mark.parametrize("address", [ELSEWHERE, "http://memory.example.com/mcp", "https://127.0.0.1:8787/mcp", "not a url"])
 def test_only_a_loopback_address_is_ever_asked(
-    address: str, server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
+    address: str, in_process: InProcessTools, contacted: list[str], monkeypatch: pytest.MonkeyPatch, capsys: Any,
 ) -> None:
     """Memory text must not leave the machine through a hook, whatever the variable says."""
     hook, env, tool, arguments = LOOKUPS[0]
-    opened: list[Any] = []
-    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: opened.append(a) or (_ for _ in ()).throw(OSError("blocked")))
 
     _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": address})
 
-    assert opened == []
+    assert contacted == []
     assert in_process.calls == [(tool, arguments)]
+
+
+def test_a_redirect_to_another_machine_is_not_followed(
+    server: StubMemoryServer, in_process: InProcessTools, contacted: list[str], monkeypatch: pytest.MonkeyPatch, capsys: Any,
+) -> None:
+    """Checking the first address is not enough: the answer may point somewhere else."""
+    hook, env, tool, arguments = LOOKUPS[0]
+    server.mode = "redirect"
+
+    out: str = _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
+
+    assert contacted == ["127.0.0.1"]
+    assert len(server.calls) == 1
+    assert in_process.calls == [(tool, arguments)]
+    assert "FOUNDROW" in _context(out)
+
+
+def test_an_answer_that_never_finishes_is_given_up_on(
+    server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
+) -> None:
+    """The time allowed is for the whole answer. A slow trickle must not hold a hook for as long as it lasts."""
+    hook, env, tool, arguments = LOOKUPS[0]
+    server.mode = "drip"
+    server.drip_seconds = 4.0
+    source: str = hook_python(hook)
+    assert "_J5_SERVER_SECONDS = 5.0" in source
+    source = source.replace("_J5_SERVER_SECONDS = 5.0", "_J5_SERVER_SECONDS = 0.5")
+
+    started: float = time.monotonic()
+    out: str = _run(source, monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
+
+    assert time.monotonic() - started < 2.5
+    assert in_process.calls == [(tool, arguments)]
+    assert "FOUNDROW" in _context(out)
 
 
 def test_the_request_is_a_single_tools_call_post(
@@ -187,12 +250,22 @@ def test_the_request_is_a_single_tools_call_post(
 
 
 # ---------------------------------------------------------------------------
-# PreCompact: one lookup, then one write when the model saved nothing.
+# PreCompact: one lookup, then one write when the model saved nothing. A write
+# is different from a lookup: once the server has been asked, nobody knows
+# whether it acted, so the write is not blindly made a second time.
 # ---------------------------------------------------------------------------
 
 PRECOMPACT_ENV: dict[str, str] = {
     "NB_CWD": "Z:/proj/app", "NB_SESSION_CWD": "Z:/wt/app-topic", "NB_BRANCH": "topic", "NB_RECENT": " M a.py|",
 }
+WROTE: str = "wrote a mechanical session-state floor"
+
+
+def _a_floor_written_just_now() -> dict[str, Any]:
+    return {"results": [{
+        "id": "floor", "type": "project", "tags": ["session-state", "precompact", "mechanical-floor"],
+        "content": "{}", "created_at": datetime.now(timezone.utc).isoformat(),
+    }]}
 
 
 def test_precompact_looks_up_and_writes_its_floor_through_the_server(
@@ -212,21 +285,53 @@ def test_precompact_looks_up_and_writes_its_floor_through_the_server(
     # No session id: the argument is left out, because the server's schema takes a string or nothing.
     assert "source_session" not in stored
     assert in_process.calls == []
-    assert "wrote a mechanical session-state floor" in json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert WROTE in _context(out)
 
 
-def test_precompact_falls_back_for_the_lookup_and_the_write(
+def test_precompact_with_no_server_does_both_in_process(
+    in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
+) -> None:
+    """Nothing was sent, so nothing can have been written: the write is made here, once."""
+    monkeypatch.setenv("NB_SID", "s-68")
+    in_process.results["memory_recall"] = {"results": []}
+
+    out: str = _run(hook_python("precompact-enforce.sh"), monkeypatch, capsys,
+                    PRECOMPACT_ENV | {"J5_SERVER_URL": f"http://127.0.0.1:{_closed_port()}/mcp"})
+
+    assert in_process.names() == ["memory_recall", "memory_store"]
+    assert in_process.calls[1][1]["source_session"] == "s-68"
+    assert WROTE in _context(out)
+
+
+@pytest.mark.parametrize("mode", ["garbage", "http-500", "null", "drip"])
+def test_precompact_does_not_write_twice_when_the_server_wrote_but_did_not_say_so(
+    mode: str, server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
+) -> None:
+    server.results["memory_recall"] = {"results": []}
+    server.modes["memory_store"] = mode
+    server.drip_seconds = 2.0
+    in_process.results["memory_recall"] = _a_floor_written_just_now()  # what a look afterwards finds
+    source: str = hook_python("precompact-enforce.sh").replace("_J5_SERVER_SECONDS = 5.0", "_J5_SERVER_SECONDS = 0.5")
+
+    out: str = _run(source, monkeypatch, capsys, PRECOMPACT_ENV | {"J5_SERVER_URL": server.url})
+
+    assert [call["name"] for call in server.calls] == ["memory_recall", "memory_store"]
+    assert in_process.names() == ["memory_recall"]  # it looked; it did not write again
+    assert WROTE in _context(out)
+
+
+def test_precompact_writes_in_process_when_the_server_did_not_write(
     server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
 ) -> None:
-    monkeypatch.setenv("NB_SID", "s-68")
-    server.mode = "http-500"
+    """The floor is what a session resumes from: an unconfirmed write must still end with one."""
+    server.results["memory_recall"] = {"results": []}
+    server.modes["memory_store"] = "http-500"
     in_process.results["memory_recall"] = {"results": []}
 
     out: str = _run(hook_python("precompact-enforce.sh"), monkeypatch, capsys, PRECOMPACT_ENV | {"J5_SERVER_URL": server.url})
 
-    assert [name for name, _ in in_process.calls] == ["memory_recall", "memory_store"]
-    assert in_process.calls[1][1]["source_session"] == "s-68"
-    assert "wrote a mechanical session-state floor" in json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert in_process.names() == ["memory_recall", "memory_store"]
+    assert WROTE in _context(out)
 
 
 # ---------------------------------------------------------------------------
@@ -234,15 +339,18 @@ def test_precompact_falls_back_for_the_lookup_and_the_write(
 # ---------------------------------------------------------------------------
 
 
+def _prelude(monkeypatch: pytest.MonkeyPatch, url: str) -> dict[str, Any]:
+    monkeypatch.setenv("J5_SERVER_URL", url)
+    scope: dict[str, Any] = {}
+    exec(compile(server_tool_prelude(), "prelude", "exec"), scope)
+    return scope
+
+
 def test_the_prelude_drops_arguments_that_are_none_only_for_the_server(
     server: StubMemoryServer, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The server validates arguments against the tool's schema, where a missing value is absent, not null."""
-    import asyncio
-
-    monkeypatch.setenv("J5_SERVER_URL", server.url)
-    scope: dict[str, Any] = {}
-    exec(compile(server_tool_prelude(), "prelude", "exec"), scope)
+    scope = _prelude(monkeypatch, server.url)
     seen: list[dict[str, Any]] = []
 
     async def in_process_tool(**kwargs: Any) -> Any:
@@ -255,3 +363,30 @@ def test_the_prelude_drops_arguments_that_are_none_only_for_the_server(
     server.mode = "http-500"
     asyncio.run(scope["j5_tool"]("memory_search", {"query": "q", "project_dir": None}, in_process_tool))
     assert seen == [{"query": "q", "project_dir": None}]
+
+
+def test_an_unconfirmed_write_is_raised_not_repeated(server: StubMemoryServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    scope = _prelude(monkeypatch, server.url)
+    server.mode = "garbage"
+    written: list[dict[str, Any]] = []
+
+    async def in_process_store(**kwargs: Any) -> Any:
+        written.append(kwargs)
+        return {"action": "inserted", "memory_id": "x"}
+
+    with pytest.raises(Exception, match="did not confirm"):
+        asyncio.run(scope["j5_tool"]("memory_store", {"content": "c", "type": "project"}, in_process_store, repeatable=False))
+    assert written == []
+
+
+def test_a_write_the_server_was_never_sent_is_made_in_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    scope = _prelude(monkeypatch, f"http://127.0.0.1:{_closed_port()}/mcp")
+    written: list[dict[str, Any]] = []
+
+    async def in_process_store(**kwargs: Any) -> Any:
+        written.append(kwargs)
+        return {"action": "inserted", "memory_id": "x"}
+
+    result = asyncio.run(scope["j5_tool"]("memory_store", {"content": "c", "type": "project"}, in_process_store, repeatable=False))
+    assert result == {"action": "inserted", "memory_id": "x"}
+    assert written == [{"content": "c", "type": "project"}]
