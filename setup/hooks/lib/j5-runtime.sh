@@ -76,7 +76,9 @@ def _j5_text(value):
     return value is None or isinstance(value, str)
 
 def _j5_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    # Within a range a hook can print with two decimals: not NaN, not an
+    # infinity, and not an integer too large to format as a float.
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and -1e9 < value < 1e9
 
 def _j5_is_result(name, value):
     """Whether `value` is what tool `name` returns, down to the fields a hook reads.

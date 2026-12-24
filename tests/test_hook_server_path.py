@@ -24,7 +24,6 @@ import pytest
 
 from claude_memory import config
 from claude_memory.db import connection as connection_module
-from claude_memory.db import queries
 from claude_memory.mcp import tools
 
 from tests.conftest import _TEST_SCHEMA_SQL
@@ -184,8 +183,9 @@ def test_an_answer_that_is_not_a_result_falls_back_to_the_in_process_tool(
     {"results": [{"content": "ok", "score": 0.9, "lexical_score": None}]},
     {"results": [{"content": "ok", "score": 0.9, "semantic_score": None}]},
     {"results": [{"content": "ok", "score": 0.9, "tags": [{}]}]},
+    {"results": [{"content": "ok", "score": 10**400}]},
 ], ids=["null-row", "text-row", "content-not-text", "tags-not-a-list", "score-not-a-number", "results-not-a-list",
-        "score-null", "lexical-score-null", "semantic-score-null", "tag-not-text"])
+        "score-null", "lexical-score-null", "semantic-score-null", "tag-not-text", "score-too-large-to-print"])
 @pytest.mark.parametrize(("hook", "env", "tool", "arguments"), LOOKUPS, ids=LOOKUP_IDS)
 def test_rows_that_are_not_memory_rows_fall_back_to_the_in_process_tool(
     answer: dict[str, Any], hook: str, env: dict[str, str], tool: str, arguments: dict[str, Any],
@@ -354,9 +354,13 @@ class StoredFloors:
         mp.setattr(connection_module, "get_connection", _open)
 
     def store(self, arguments: dict[str, Any]) -> None:
-        """What a server does with a `memory_store` call it was sent."""
+        """What a server does with a `memory_store` call it was sent.
+
+        Like the engine, a new checkpoint archives the project's earlier ones.
+        """
         now: str = datetime.now(timezone.utc).isoformat()
         conn: sqlite3.Connection = sqlite3.connect(str(self.path))
+        conn.execute("UPDATE memories SET tier = 'archived' WHERE project_dir = ?", (arguments["project_dir"],))
         conn.execute(
             "INSERT INTO memories (id, content, type, tags, created_at, updated_at, last_accessed, importance, project_dir)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -378,6 +382,14 @@ class StoredFloors:
 def floors(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     yield StoredFloors(monkeypatch, tmp_path)
     config.get_settings.cache_clear()
+
+
+# A floor left by another session of the same project.
+_ANOTHER_FLOOR: dict[str, Any] = {
+    "content": json.dumps({"written_by": "precompact-enforce.sh", "written_at_utc": "2026-11-03T09:30:00+00:00"}),
+    "type": "project", "tags": ["session-state", "precompact", "mechanical-floor"], "importance": 7.0,
+    "project_dir": "Z:/proj/app",
+}
 
 
 def _server_stores_what_it_is_sent(server: StubMemoryServer, floors: StoredFloors) -> None:
@@ -430,40 +442,57 @@ def test_precompact_does_not_take_another_floor_for_its_own(
     server: StubMemoryServer, in_process: InProcessTools, floors: StoredFloors, monkeypatch: pytest.MonkeyPatch, capsys: Any,
 ) -> None:
     """Another session of the same project can compact at the same moment and leave a floor too."""
-    floors.store({
-        "content": json.dumps({"written_by": "precompact-enforce.sh", "written_at_utc": "2026-11-03T09:30:00+00:00"}),
-        "type": "project", "tags": ["session-state", "precompact", "mechanical-floor"], "importance": 7.0,
-        "project_dir": PRECOMPACT_ENV["NB_CWD"],
-    })
+    floors.store(_ANOTHER_FLOOR)
     server.results["memory_recall"] = {"results": []}
     server.modes["memory_store"] = "http-500"
+    # A recall afterwards would return that other floor, stored a moment ago.
+    in_process.results["memory_recall"] = {"results": [{
+        "id": "other", "type": "project", "tags": _ANOTHER_FLOOR["tags"], "content": _ANOTHER_FLOOR["content"],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }]}
 
     out: str = _run(hook_python("precompact-enforce.sh"), monkeypatch, capsys, PRECOMPACT_ENV | {"J5_SERVER_URL": server.url})
 
-    assert in_process.names() == ["memory_store"]
+    assert "memory_store" in in_process.names()
     assert WROTE in _context(out)
 
 
-@pytest.mark.parametrize("look", ["raises", "missing"])
-def test_precompact_still_writes_when_it_cannot_look_for_the_floor(
-    look: str, server: StubMemoryServer, in_process: InProcessTools, floors: StoredFloors,
-    monkeypatch: pytest.MonkeyPatch, capsys: Any,
+def test_precompact_finds_its_floor_behind_a_newer_checkpoint(
+    server: StubMemoryServer, in_process: InProcessTools, floors: StoredFloors, monkeypatch: pytest.MonkeyPatch, capsys: Any,
 ) -> None:
-    """Not knowing is not a reason to leave a session with nothing to resume from."""
-    if look == "raises":
-        def boom(*args: Any, **kwargs: Any) -> Any:
-            raise sqlite3.OperationalError("database is locked")
+    """The server stored the floor, did not say so, and another session's checkpoint landed right after it."""
+    def on_call(name: Any, arguments: dict[str, Any]) -> None:
+        if name == "memory_store":
+            floors.store(arguments)
+            floors.store(_ANOTHER_FLOOR)  # newer, and it archives the one before it
 
-        monkeypatch.setattr(queries, "get_latest_session_state", boom)
-    else:
-        # A server package from before this reader existed.
-        monkeypatch.delattr(queries, "get_latest_session_state")
+    server.on_call = on_call
     server.results["memory_recall"] = {"results": []}
     server.modes["memory_store"] = "http-500"
 
     out: str = _run(hook_python("precompact-enforce.sh"), monkeypatch, capsys, PRECOMPACT_ENV | {"J5_SERVER_URL": server.url})
 
-    assert in_process.names() == ["memory_store"]
+    assert "memory_store" not in in_process.names()  # the floor is there; it is not written again
+    assert floors.count() == 2
+    assert WROTE in _context(out)
+
+
+def test_precompact_still_writes_when_it_cannot_look_for_the_floor(
+    server: StubMemoryServer, in_process: InProcessTools, floors: StoredFloors,
+    monkeypatch: pytest.MonkeyPatch, capsys: Any,
+) -> None:
+    """Not knowing is not a reason to leave a session with nothing to resume from."""
+    def locked(*args: Any, **kwargs: Any) -> Any:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(connection_module, "get_connection", locked)
+    server.results["memory_recall"] = {"results": []}
+    server.modes["memory_store"] = "http-500"
+    in_process.errors["memory_recall"] = RuntimeError("lookup unavailable")  # nor by a recall
+
+    out: str = _run(hook_python("precompact-enforce.sh"), monkeypatch, capsys, PRECOMPACT_ENV | {"J5_SERVER_URL": server.url})
+
+    assert "memory_store" in in_process.names()
     assert WROTE in _context(out)
 
 
