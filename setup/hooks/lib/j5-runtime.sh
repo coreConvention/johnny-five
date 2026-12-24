@@ -76,7 +76,7 @@ def _j5_text(value):
     return value is None or isinstance(value, str)
 
 def _j5_number(value):
-    return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool))
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 def _j5_is_result(name, value):
     """Whether `value` is what tool `name` returns, down to the fields a hook reads.
@@ -96,9 +96,13 @@ def _j5_is_result(name, value):
                 return False
             if not all(_j5_text(row.get(key)) for key in ("id", "content", "type", "created_at", "updated_at")):
                 return False
-            if not all(_j5_number(row.get(key)) for key in ("score", "semantic_score", "lexical_score", "importance")):
+            # A hook compares and formats these as numbers. It has a default
+            # for one that is left out, and none for one that is null.
+            if not all(_j5_number(row[key]) for key in ("score", "semantic_score", "lexical_score") if key in row):
                 return False
-            if not (row.get("tags") is None or isinstance(row.get("tags"), list)):
+            # Tags are looked up in sets, so each must be text.
+            tags = row.get("tags")
+            if not (tags is None or (isinstance(tags, list) and all(isinstance(tag, str) for tag in tags))):
                 return False
         return True
     if name == "memory_store":
