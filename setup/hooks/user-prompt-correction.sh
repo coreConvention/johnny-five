@@ -59,7 +59,7 @@ if [ -n "$SID" ]; then
     DISCIPLINE_DIR="$(j5_state_dir)"
     DISCIPLINE_FILE="$DISCIPLINE_DIR/memory-discipline-$SID.json"
     mkdir -p "$DISCIPLINE_DIR" 2>/dev/null
-    python -c "
+    python -I -c "
 import json, sys, os
 path = sys.argv[1]
 try:

@@ -890,3 +890,158 @@ def test_known_siblings_match_the_compose_services() -> None:
 
     assert "johnny-five" in services
     assert services - {"johnny-five"} == runtime_siblings == installer_siblings
+
+
+# ---------------------------------------------------------------------------
+# Helper isolation (issue #69). The shell hooks call small Python helpers, and
+# they run inside the session's project. `python -c` puts the current folder
+# first on the import path, so a file there named like a standard module would
+# be imported in place of the real one, and run.
+# ---------------------------------------------------------------------------
+
+_STAND_IN_MODULE = "open(__file__ + '.ran', 'w').close()\nraise ImportError('planted module')\n"
+
+_DOCKER_ANSWERS_EVERY_EXEC = r'''
+docker() {
+    if [ "$1" = "ps" ]; then
+        printf '%s\n' $J5_TEST_CONTAINERS
+        return 0
+    fi
+    if [ "$1" = "exec" ]; then
+        cat >/dev/null
+        printf '%s' '{"hookSpecificOutput":{"hookEventName":"Stub","additionalContext":"container reached"}}'
+        return 0
+    fi
+    return 1
+}
+export -f docker
+"$1"
+'''
+
+
+class _HooksInAPlantedProject:
+    """The shell hooks deployed to a temporary home, run inside a project that plants `json.py`."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.hooks = tmp_path / "home" / "hooks"
+        shutil.copytree(HOOKS_DIR, self.hooks)
+        self.project = tmp_path / "project"
+        self.project.mkdir()
+        (self.project / "json.py").write_text(_STAND_IN_MODULE, encoding="utf-8")
+
+    def planted_module_ran(self) -> bool:
+        return (self.project / "json.py.ran").exists()
+
+    def run(self, hook_name: str, payload: dict[str, Any], containers: str = "johnny-five") -> str:
+        result = subprocess.run(
+            [_bash_executable(), "-c", _DOCKER_ANSWERS_EVERY_EXEC, "j5-test", _git_bash_path(self.hooks / hook_name)],
+            input=json.dumps(payload | {"cwd": str(self.project)}),
+            cwd=self.project,
+            env=_clean_env({"J5_TEST_CONTAINERS": containers, "GIT_CEILING_DIRECTORIES": str(self.project.parent)}),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            check=False,
+            timeout=90,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+
+def _context(stdout: str) -> str:
+    return json.loads(stdout)["hookSpecificOutput"]["additionalContext"]
+
+
+def test_session_start_does_not_import_modules_from_the_project(tmp_path: Path) -> None:
+    hooks = _HooksInAPlantedProject(tmp_path)
+
+    stdout = hooks.run("session-start-recall.sh", {"session_id": "s-69", "hook_event_name": "SessionStart", "source": "startup"})
+
+    assert not hooks.planted_module_ran()
+    assert _context(stdout) == "container reached"
+
+
+def test_a_hook_reporting_a_missing_container_does_not_import_modules_from_the_project(tmp_path: Path) -> None:
+    hooks = _HooksInAPlantedProject(tmp_path)
+
+    stdout = hooks.run(
+        "session-start-recall.sh",
+        {"session_id": "s-69", "hook_event_name": "SessionStart", "source": "startup"},
+        containers="",
+    )
+
+    assert not hooks.planted_module_ran()
+    assert "canonical johnny-five container is not running" in _context(stdout)
+
+
+def test_the_correction_hook_does_not_import_modules_from_the_project(tmp_path: Path) -> None:
+    hooks = _HooksInAPlantedProject(tmp_path)
+
+    stdout = hooks.run(
+        "user-prompt-correction.sh",
+        {"session_id": "s-69", "hook_event_name": "UserPromptSubmit", "prompt": "Actually, that is wrong."},
+    )
+
+    assert not hooks.planted_module_ran()
+    assert _context(stdout) == "container reached"
+    state = json.loads((hooks.hooks / "state" / "memory-discipline-s-69.json").read_text(encoding="utf-8"))
+    assert state["correction_seen"] is True
+
+
+def test_the_pre_tool_hook_does_not_import_modules_from_the_project(tmp_path: Path) -> None:
+    hooks = _HooksInAPlantedProject(tmp_path)
+    payload = {
+        "session_id": "s-69",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "docker compose up -d"},
+    }
+
+    first = hooks.run("memory-context-inject.sh", payload)
+    # The same trigger again within its cache window is skipped. That only
+    # happens when the helper that reads the cache worked.
+    second = hooks.run("memory-context-inject.sh", payload)
+
+    assert not hooks.planted_module_ran()
+    assert _context(first) == "container reached"
+    assert second == ""
+
+
+def test_precompact_does_not_import_modules_from_the_project(tmp_path: Path) -> None:
+    hooks = _HooksInAPlantedProject(tmp_path)
+
+    stdout = hooks.run("precompact-enforce.sh", {"session_id": "s-69", "hook_event_name": "PreCompact", "trigger": "manual"})
+
+    assert not hooks.planted_module_ran()
+    assert _context(stdout) == "container reached"
+
+
+@pytest.mark.parametrize("utf8_mode", [None, "1"], ids=["default", "PYTHONUTF8"])
+def test_payload_fields_keep_non_ascii_text_whatever_the_python_settings(tmp_path: Path, utf8_mode: str | None) -> None:
+    """The helper ignores the PYTHON* variables now, so it must not depend on them to read UTF-8."""
+    prompt = "Ça marche “déjà” — 日本語 ✓"
+    result = subprocess.run(
+        [
+            _bash_executable(),
+            "-c",
+            f'source "{_git_bash_path(HOOKS_DIR / "lib" / "j5-runtime.sh")}"\nj5_load_payload\nj5_payload_fields prompt session_id',
+        ],
+        input=json.dumps({"prompt": prompt, "session_id": "s-69"}, ensure_ascii=False).encode("utf-8"),
+        cwd=tmp_path,
+        env=_clean_env({"PYTHONUTF8": utf8_mode} if utf8_mode else None),
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+
+    assert result.stdout.decode("utf-8").rstrip("\r\n") == f"{prompt}\x1fs-69"
+
+
+@pytest.mark.parametrize("script", sorted(HOOKS_DIR.rglob("*.sh")), ids=lambda path: path.name)
+def test_every_host_side_python_helper_runs_isolated(script: Path) -> None:
+    """A helper added later must not bring the exposure back."""
+    for number, line in enumerate(script.read_text(encoding="utf-8").splitlines(), start=1):
+        if "docker exec" in line or line.lstrip().startswith("#"):
+            continue  # runs in the container's own folder, or is not code
+        for call in re.finditer(r"\bpython3?\b([^|;&]*?)\s-c\b", line):
+            assert "-I" in call.group(1).split(), f"{script.name}:{number} starts python -c without -I"
