@@ -32,7 +32,7 @@ j5_load_payload
 
 # With a runtime library that predates the server path, call the tool in this
 # process as before.
-: "${J5_SERVER_TOOL_PY:=async def j5_tool(name, arguments, in_process): return await in_process(**arguments)}"
+: "${J5_SERVER_TOOL_PY:=async def j5_tool(name, arguments, in_process, repeatable=True): return await in_process(**arguments)}"
 
 # Parse prompt + cwd + session_id. Python is the portable JSON tool here.
 parsed="$(j5_payload_fields prompt cwd session_id)"

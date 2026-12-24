@@ -10,11 +10,15 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 HOOKS_DIR: Path = Path(__file__).parents[1] / "setup" / "hooks"
+
+# A documentation-only address (RFC 5737): nothing may ever be sent to it.
+ELSEWHERE: str = "http://192.0.2.7:8787/mcp"
 
 
 def heredoc(text: str, marker: str) -> str:
@@ -37,15 +41,30 @@ def hook_python(hook_name: str, marker: str = "PYEOF") -> str:
 
 
 class StubMemoryServer:
-    """A loopback HTTP server that answers ``tools/call`` the way the memory server does."""
+    """A loopback HTTP server that answers ``tools/call`` the way the memory server does.
+
+    ``mode`` chooses the answer, and ``modes`` overrides it for one tool:
+
+    - ``event``: one server-sent event, as the real endpoint answers (the default)
+    - ``json``: the same answer as plain JSON
+    - ``http-500``, ``garbage``: a failed or unreadable answer
+    - ``tool-error``: the server's own shape for a tool that raised
+    - ``null``, ``empty``, ``list``: a well-formed answer that is not a result
+    - ``redirect``: a redirect to an address that is not on this machine
+    - ``drip``, ``drip-headers``, ``drip-chunks``: an answer that keeps arriving, a
+      little at a time, for ``drip_seconds``: in its body, its header block, or
+      the framing of a chunked body
+
+    A result of any shape can be served by putting it in ``results``.
+    """
 
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
         self.requests: list[dict[str, Any]] = []
         self.results: dict[str, Any] = {}
-        # "event" (one server-sent event, as the real endpoint answers), "json",
-        # "http-500", "garbage", or "tool-error" (the server's own failure shape).
         self.mode: str = "event"
+        self.modes: dict[str, str] = {}
+        self.drip_seconds: float = 3.0
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -54,23 +73,57 @@ class StubMemoryServer:
                 message: dict[str, Any] = json.loads(body)
                 stub.requests.append({"path": self.path, "headers": dict(self.headers), "message": message})
                 params: dict[str, Any] = message.get("params") or {}
-                stub.calls.append({"name": params.get("name"), "arguments": params.get("arguments")})
-                if stub.mode == "http-500":
+                name: Any = params.get("name")
+                stub.calls.append({"name": name, "arguments": params.get("arguments")})
+                mode: str = stub.modes.get(name, stub.mode)
+
+                if mode == "http-500":
                     self.send_response(500)
                     self.end_headers()
                     return
-                if stub.mode == "garbage":
+                if mode == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", ELSEWHERE)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if mode in ("drip", "drip-headers", "drip-chunks"):
+                    # Where the trickle is: in the body, in the header block,
+                    # or in the framing of a chunked body.
+                    if mode == "drip-headers":
+                        start, piece = b"HTTP/1.1 200 OK\r\n", b"X-Still-Working: 1\r\n"
+                    elif mode == "drip-chunks":
+                        start = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        piece = b"1"  # one more digit of a chunk size that never ends
+                    else:
+                        start = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+                        piece = b": still working\r\n"
+                    stop: float = time.monotonic() + stub.drip_seconds
+                    try:
+                        self.wfile.write(start)
+                        while time.monotonic() < stop:
+                            self.wfile.write(piece)
+                            self.wfile.flush()
+                            time.sleep(0.1)
+                    except OSError:
+                        pass  # the client gave up, as it should
+                    self.close_connection = True
+                    return
+
+                if mode == "garbage":
                     payload, content_type = b"not an answer", "text/plain"
                 else:
-                    value: Any = stub.results.get(params.get("name"), {"results": []})
-                    if stub.mode == "tool-error":
-                        value = {"error": "disk on fire", "tool": params.get("name")}
+                    value: Any = stub.results.get(name, {"results": []})
+                    if mode == "tool-error":
+                        value = {"error": "disk on fire", "tool": name}
+                    elif mode in ("null", "empty", "list"):
+                        value = {"null": None, "empty": {}, "list": []}[mode]
                     answer: str = json.dumps({
                         "jsonrpc": "2.0",
                         "id": message.get("id"),
                         "result": {"content": [{"type": "text", "text": json.dumps(value, indent=2)}], "isError": False},
                     })
-                    if stub.mode == "json":
+                    if mode == "json":
                         payload, content_type = answer.encode("utf-8"), "application/json"
                     else:
                         payload, content_type = f"event: message\r\ndata: {answer}\r\n\r\n".encode("utf-8"), "text/event-stream"
@@ -84,6 +137,7 @@ class StubMemoryServer:
                 return
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
     @property

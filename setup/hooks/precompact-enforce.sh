@@ -42,7 +42,7 @@ fi
 # Python inside the container always emits valid JSON on stdout (try/except-wrapped).
 # With a runtime library that predates the server path, call the tool in this
 # process as before.
-: "${J5_SERVER_TOOL_PY:=async def j5_tool(name, arguments, in_process): return await in_process(**arguments)}"
+: "${J5_SERVER_TOOL_PY:=async def j5_tool(name, arguments, in_process, repeatable=True): return await in_process(**arguments)}"
 
 IFS= read -r -d '' HOOK_PY <<'PYEOF'
 import asyncio, json, os, sys
@@ -51,6 +51,21 @@ from datetime import datetime, timedelta, timezone
 def emit(payload):
     sys.stdout.write(json.dumps(payload))
     sys.stdout.flush()
+
+def saved_just_now(recall):
+    """Whether a recall holds a session-state stored in the last 120 seconds."""
+    now = datetime.now(timezone.utc)
+    for r in recall.get('results', []) or []:
+        tags = r.get('tags') or []
+        if 'session-state' in tags and 'precompact' in tags:
+            ca = r.get('created_at') or r.get('updated_at') or ''
+            try:
+                ts = datetime.fromisoformat(ca.replace('Z', '+00:00'))
+                if now - ts < timedelta(seconds=120):
+                    return True
+            except Exception:
+                continue
+    return False
 
 async def main():
     cwd = os.environ.get('NB_CWD', '') or ''
@@ -72,18 +87,7 @@ async def main():
             {"project_dir": cwd, "initial_context": 'session-state precompact', "top_k": 10},
             tools.tool_memory_recall,
         )
-        now = datetime.now(timezone.utc)
-        for r in recall.get('results', []) or []:
-            tags = r.get('tags') or []
-            if 'session-state' in tags and 'precompact' in tags:
-                ca = r.get('created_at') or r.get('updated_at') or ''
-                try:
-                    ts = datetime.fromisoformat(ca.replace('Z', '+00:00'))
-                    if now - ts < timedelta(seconds=120):
-                        recent_save_found = True
-                        break
-                except Exception:
-                    continue
+        recent_save_found = saved_just_now(recall)
     except Exception as e:
         # Recall failed — proceed to write floor as if nothing was saved.
         emit({"continue": True, "hookSpecificOutput": {"hookEventName": "PreCompact", "additionalContext": f"precompact-enforce: recall check failed ({e}). Compaction proceeds; next session may lack state."}})
@@ -113,20 +117,35 @@ async def main():
         "written_by": "precompact-enforce.sh",
         "written_at_utc": datetime.now(timezone.utc).isoformat(),
     }
+    store = {
+        "content": json.dumps(floor, indent=2),
+        "type": 'project',
+        "tags": ['session-state', 'precompact', 'mechanical-floor'],
+        "importance": 7.0,
+        "project_dir": cwd,
+        "source_session": sid,
+        "metadata": {"floor": True, "branch": branch},
+    }
     try:
-        await j5_tool(
-            "memory_store",
-            {
-                "content": json.dumps(floor, indent=2),
-                "type": 'project',
-                "tags": ['session-state', 'precompact', 'mechanical-floor'],
-                "importance": 7.0,
-                "project_dir": cwd,
-                "source_session": sid,
-                "metadata": {"floor": True, "branch": branch},
-            },
-            tools.tool_memory_store,
-        )
+        try:
+            await j5_tool("memory_store", store, tools.tool_memory_store, repeatable=False)
+        except Exception:
+            # The server was sent the floor and did not confirm it. It may have
+            # stored it all the same, so look before writing again. The look
+            # and the write go in this process: the server is the thing that
+            # just failed. A session must always have a floor to resume from,
+            # so when the look fails too, or finds nothing, the floor is
+            # written here. If the server's own write then lands late, there
+            # are two: the engine keeps the newer one live and archives the
+            # other, which is what it does with every repeated snapshot.
+            try:
+                already = saved_just_now(await tools.tool_memory_recall(
+                    project_dir=cwd, initial_context='session-state precompact', top_k=10,
+                ))
+            except Exception:
+                already = False
+            if not already:
+                await tools.tool_memory_store(**store)
         emit({
             "continue": True,
             "hookSpecificOutput": {
