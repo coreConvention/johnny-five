@@ -231,6 +231,14 @@ def test_sections_still_fill_when_checkpoints_lead_the_ranking(hook: Harness, ca
         assert row["content"] not in text
 
 
+def test_header_counts_the_rows_shown_not_the_rows_recalled(hook: Harness, capsys) -> None:
+    """Recall returns more rows than the block prints; the reader has only the printed ones."""
+    hook.results = [_rr("c1", "project", "OLDCHECKPOINT", ["session-state"]),
+                    _rr("p1", "project", "PLAINPROJECT"), _rr("l1", "lesson", "LESSONROW")]
+    text: str = hook.run(capsys)
+    assert f"Scoped to `project_dir={CWD}`. 2 memories shown below, of 3 recalled.\n" in text
+
+
 def test_project_rows_are_not_labelled_recent(hook: Harness, capsys) -> None:
     """The bucket is in ranked order; nothing sorts it by date (issue #60)."""
     hook.results = [_rr("p1", "project", "PROJECTROW")]

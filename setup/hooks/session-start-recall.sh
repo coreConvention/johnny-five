@@ -176,7 +176,8 @@ async def main():
             projects.append(r)
 
     lines = ["# Resume Context (auto-recalled by session-start-recall hook)", ""]
-    lines.append(f"Scoped to `project_dir={cwd}`. {len(results)} memories loaded.")
+    shown = len(projects) + len(lessons) + len(preferences)
+    lines.append(f"Scoped to `project_dir={cwd}`. {shown} memories shown below, of {len(results)} recalled.")
     if session_root:
         lines.append(f"This session runs in the git worktree `{session_root}`, which shares this project's memories; pass the project_dir above on manual memory calls.")
 

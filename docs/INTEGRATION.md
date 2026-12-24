@@ -379,7 +379,7 @@ With Tier 2 enabled, the first thing in Claude's context is the `# Resume Contex
 ```markdown
 # Resume Context (auto-recalled by session-start-recall hook)
 
-Scoped to `project_dir=/projects/your-app`. 12 memories loaded.
+Scoped to `project_dir=/projects/your-app`. 3 memories shown below, of 40 recalled.
 
 ## Last session-state (2026-04-20 23:16 UTC, importance 9.0)
 ```
