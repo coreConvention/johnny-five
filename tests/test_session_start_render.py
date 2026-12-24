@@ -80,8 +80,9 @@ class Harness:
             return tracked  # type: ignore[return-value]
 
         async def _recall(**kwargs: Any) -> dict[str, Any]:
+            # Like the real recall, never more rows than the hook asked for.
             self.calls.append(kwargs)
-            return {"results": self.results}
+            return {"results": self.results[: kwargs["top_k"]]}
 
         mp.setattr(connection_module, "get_connection", _open)
         mp.setattr(tools, "tool_memory_recall", _recall)
@@ -169,6 +170,65 @@ def test_failed_lookup_falls_back_to_the_topic_branch(hook: Harness, capsys) -> 
     hook.mp.setattr(queries, "get_latest_session_state", boom, raising=False)
     hook.run(capsys, branch_context=BRANCH_CONTEXT)
     assert hook.calls[0]["initial_context"] == BRANCH_CONTEXT
+
+
+# ---------------------------------------------------------------------------
+# Session checkpoints stay out of the sections (issue #63). The newest one is
+# printed in full under "Last session-state"; the others are older versions of
+# the same thing, and they are what a session-state query matches best.
+# ---------------------------------------------------------------------------
+
+CHECKPOINT_TAGS: tuple[str, ...] = ("session-state", "kind:session-state", "precompact")
+
+
+def test_the_engine_marks_a_session_state_with_the_same_tags() -> None:
+    """The hook spells the tags out, so a tag added to the engine's set must be added here and there."""
+    assert set(queries.SESSION_STATE_TAGS) == set(CHECKPOINT_TAGS)
+
+
+@pytest.mark.parametrize("tag", CHECKPOINT_TAGS)
+def test_checkpoint_rows_are_left_out_of_the_project_section(
+    hook: Harness, capsys, tag: str
+) -> None:
+    hook.results = [_rr("c1", "project", "OLDCHECKPOINT", ["area:x", tag]),
+                    _rr("p1", "project", "PLAINPROJECT", ["area:x"])]
+    text: str = hook.run(capsys)
+    assert "OLDCHECKPOINT" not in text
+    assert "## Top project memories\n- PLAINPROJECT" in text
+
+
+@pytest.mark.parametrize("tag", CHECKPOINT_TAGS)
+@pytest.mark.parametrize(("row_type", "heading"), [
+    ("lesson", "## Top lessons for this project"),
+    ("user", "## User preferences / feedback"),
+    ("feedback", "## User preferences / feedback"),
+])
+def test_a_checkpoint_tag_never_hides_a_lesson_or_a_preference(
+    hook: Harness, capsys, tag: str, row_type: str, heading: str
+) -> None:
+    """Durable lessons and preferences carry these tags too; only `project` rows are checkpoints."""
+    hook.results = [_rr("d1", row_type, "DURABLEROW", [tag])]
+    text: str = hook.run(capsys)
+    assert f"{heading}\n- DURABLEROW" in text
+
+
+def test_sections_still_fill_when_checkpoints_lead_the_ranking(hook: Harness, capsys) -> None:
+    """Ten of the first fifteen rows were checkpoints in the issue #63 replay."""
+    checkpoints = [_rr(f"c{i}", "project", f"CHECKPOINT{i}", ["session-state"]) for i in range(10)]
+    wanted = ([_rr(f"p{i}", "project", f"PROJECT{i}") for i in range(3)]
+              + [_rr(f"l{i}", "lesson", f"LESSON{i}") for i in range(5)]
+              + [_rr(f"f{i}", "feedback", f"PREFERENCE{i}") for i in range(3)])
+    beyond_the_caps = [_rr("p3", "project", "PROJECT3"), _rr("l5", "lesson", "LESSON5"),
+                       _rr("f3", "feedback", "PREFERENCE3")]
+    hook.results = checkpoints + wanted + beyond_the_caps
+
+    text: str = hook.run(capsys)
+
+    assert "CHECKPOINT" not in text
+    for row in wanted:
+        assert f"- {row['content']}\n" in text
+    for row in beyond_the_caps:
+        assert row["content"] not in text
 
 
 def test_project_rows_are_not_labelled_recent(hook: Harness, capsys) -> None:

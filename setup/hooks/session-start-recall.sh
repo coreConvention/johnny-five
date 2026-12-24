@@ -7,6 +7,8 @@
 #     user preferences, top project memories (all scoped to current project_dir).
 #   - Ranks them against the work in hand: the opening of that session-state,
 #     else the topic branch and its last commit subjects, else no query text.
+#   - Leaves older session checkpoints out of the sections; the newest one is
+#     already printed in full.
 #   - Formats them into a Markdown block.
 #   - Emits as hookSpecificOutput.additionalContext so Claude sees it as
 #     part of session-start context — no tool call required from the model.
@@ -73,6 +75,21 @@ def query_head(text):
         return words
     return words[:QUERY_HEAD_CHARS].rsplit(' ', 1)[0]
 
+# A `project` row with one of these tags is a session checkpoint. The newest
+# is printed in full under "Last session-state"; the others are older versions
+# of the same thing, and they are what a session-state query matches best, so
+# they stay out of the sections (issue #63). The set mirrors
+# claude_memory.db.queries.SESSION_STATE_TAGS; it is spelled out because this
+# hook also runs against servers that predate that name.
+CHECKPOINT_TAGS = frozenset(('session-state', 'precompact', 'kind:session-state'))
+
+# The sections print 11 rows at most. Recall is asked for more because the
+# checkpoints it returns are skipped and the rest arrive in no fixed mix of
+# types. Replayed for issue #63, checkpoints took up to 26 of 40 rows, and 40
+# was the smallest count tried that still filled every section. Every row
+# returned counts as an access, shown or not (issue #61).
+RECALL_ROWS = 40
+
 async def main():
     cwd = os.environ.get('NB_CWD', '') or ''
     session_root = os.environ.get('NB_SESSION_ROOT', '') or ''
@@ -129,7 +146,7 @@ async def main():
         result = await tools.tool_memory_recall(
             project_dir=cwd,
             initial_context=initial_context,
-            top_k=15,
+            top_k=RECALL_ROWS,
         )
     except Exception as e:
         emit(f"session-start-recall: memory_recall failed ({e}). Call it manually with project_dir='{cwd}'.")
@@ -140,7 +157,9 @@ async def main():
         emit(f"session-start-recall: johnny-five reachable but no memories for project_dir={cwd!r} yet. Store insights as you learn them.")
         return
 
-    # Categorise top memories by role.
+    # Categorise top memories by role. Only a `project` row can be a
+    # checkpoint: durable lessons and preferences carry the same tags and
+    # are never skipped for them.
     lessons = []
     preferences = []
     projects = []
@@ -153,7 +172,7 @@ async def main():
             lessons.append(r)
         elif t in ('user', 'feedback') and len(preferences) < 3:
             preferences.append(r)
-        elif t == 'project' and len(projects) < 3:
+        elif t == 'project' and len(projects) < 3 and not CHECKPOINT_TAGS.intersection(tags):
             projects.append(r)
 
     lines = ["# Resume Context (auto-recalled by session-start-recall hook)", ""]
