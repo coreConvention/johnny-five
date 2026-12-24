@@ -89,7 +89,11 @@ CWD="$(j5_project_cwd "$CWD")"
 export NB_CWD="$CWD"
 export NB_QUERY="$(printf '%s' "$PROMPT" | head -c 300)"
 
-output="$(docker exec -i -e NB_CWD -e NB_QUERY johnny-five python - <<'PYEOF' 2>/dev/null
+# With a runtime library that predates the server path, call the tool in this
+# process as before.
+: "${J5_SERVER_TOOL_PY:=async def j5_tool(name, arguments, in_process): return await in_process(**arguments)}"
+
+IFS= read -r -d '' HOOK_PY <<'PYEOF'
 import asyncio, json, os, sys
 
 def emit(context_str):
@@ -111,11 +115,10 @@ async def main():
         return
 
     try:
-        result = await tool_memory_search(
-            query=query,
-            project_dir=cwd,
-            top_k=3,
-            token_budget=600,
+        result = await j5_tool(
+            "memory_search",
+            {"query": query, "project_dir": cwd, "top_k": 3, "token_budget": 600},
+            tool_memory_search,
         )
     except Exception as e:
         emit(f"correction-signal hook: search failed ({e}).")
@@ -144,7 +147,9 @@ async def main():
 
 asyncio.run(main())
 PYEOF
-)"
+
+output="$(docker exec -i -e NB_CWD -e NB_QUERY -e J5_SERVER_URL johnny-five python - <<< "$J5_SERVER_TOOL_PY
+$HOOK_PY" 2>/dev/null)"
 
 exit_code=$?
 
