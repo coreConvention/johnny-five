@@ -131,13 +131,20 @@ async def main():
             await j5_tool("memory_store", store, tools.tool_memory_store, repeatable=False)
         except Exception:
             # The server was sent the floor and did not confirm it. It may have
-            # stored it all the same, and a second floor would archive the
-            # first, so look before writing again. The look and the write go
-            # in this process: the server is the thing that just failed.
-            check = await tools.tool_memory_recall(
-                project_dir=cwd, initial_context='session-state precompact', top_k=10,
-            )
-            if not saved_just_now(check):
+            # stored it all the same, so look before writing again. The look
+            # and the write go in this process: the server is the thing that
+            # just failed. A session must always have a floor to resume from,
+            # so when the look fails too, or finds nothing, the floor is
+            # written here. If the server's own write then lands late, there
+            # are two: the engine keeps the newer one live and archives the
+            # other, which is what it does with every repeated snapshot.
+            try:
+                already = saved_just_now(await tools.tool_memory_recall(
+                    project_dir=cwd, initial_context='session-state precompact', top_k=10,
+                ))
+            except Exception:
+                already = False
+            if not already:
                 await tools.tool_memory_store(**store)
         emit({
             "continue": True,

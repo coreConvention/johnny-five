@@ -51,7 +51,11 @@ class StubMemoryServer:
     - ``tool-error``: the server's own shape for a tool that raised
     - ``null``, ``empty``, ``list``: a well-formed answer that is not a result
     - ``redirect``: a redirect to an address that is not on this machine
-    - ``drip``: an answer that keeps arriving, a little at a time, for ``drip_seconds``
+    - ``drip``, ``drip-headers``, ``drip-chunks``: an answer that keeps arriving, a
+      little at a time, for ``drip_seconds``: in its body, its header block, or
+      the framing of a chunked body
+
+    A result of any shape can be served by putting it in ``results``.
     """
 
     def __init__(self) -> None:
@@ -83,18 +87,27 @@ class StubMemoryServer:
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                if mode == "drip":
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.end_headers()
+                if mode in ("drip", "drip-headers", "drip-chunks"):
+                    # Where the trickle is: in the body, in the header block,
+                    # or in the framing of a chunked body.
+                    if mode == "drip-headers":
+                        start, piece = b"HTTP/1.1 200 OK\r\n", b"X-Still-Working: 1\r\n"
+                    elif mode == "drip-chunks":
+                        start = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        piece = b"1"  # one more digit of a chunk size that never ends
+                    else:
+                        start = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+                        piece = b": still working\r\n"
                     stop: float = time.monotonic() + stub.drip_seconds
                     try:
+                        self.wfile.write(start)
                         while time.monotonic() < stop:
-                            self.wfile.write(b": still working\r\n")
+                            self.wfile.write(piece)
                             self.wfile.flush()
                             time.sleep(0.1)
                     except OSError:
                         pass  # the client gave up, as it should
+                    self.close_connection = True
                     return
 
                 if mode == "garbage":

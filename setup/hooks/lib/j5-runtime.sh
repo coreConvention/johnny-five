@@ -24,21 +24,86 @@ J5_KNOWN_SIBLINGS="johnny-five-dashboard"
 #
 # J5_SERVER_URL overrides the address, for a server on another port. Only a
 # loopback address is ever used: memory text does not leave the machine through
-# a hook, whatever the variable says.
+# a hook, whatever the variable says. The server gets 5 seconds for the whole
+# exchange; J5_SERVER_TIMEOUT in the container's environment changes that.
 IFS= read -r -d '' J5_SERVER_TOOL_PY <<'J5PY'
-import http.client as _j5_http, json as _j5_json, os as _j5_os, time as _j5_time
+import http.client as _j5_http, json as _j5_json, os as _j5_os, threading as _j5_threading
 import urllib.parse as _j5_urlparse
 
-# For the whole exchange, not for each read: an answer that trickles in must
-# not hold a hook for as long as it lasts.
-_J5_SERVER_SECONDS = 5.0
 _J5_ANSWER_LIMIT = 16 * 1024 * 1024
-# What a real result of each tool contains. Anything else is not a result,
-# however well-formed, and must not be taken for "nothing found".
-_J5_RESULT_KEY = {"memory_search": "results", "memory_recall": "results", "memory_store": "memory_id"}
 
 class _J5NotAsked(Exception):
     """Nothing was sent to the server, so nothing can have happened there."""
+
+def _j5_seconds():
+    # For the whole exchange: connecting, sending, and the complete answer.
+    try:
+        return min(max(float(_j5_os.environ.get("J5_SERVER_TIMEOUT") or 5.0), 0.1), 60.0)
+    except ValueError:
+        return 5.0
+
+def _j5_exchange(host, port, path, body, seconds, state, gate):
+    """Runs in its own thread, which the caller stops waiting for at the time limit."""
+    try:
+        # A plain connection to this host and port. It follows no redirect
+        # and uses no proxy, so the request cannot end up anywhere else.
+        connection = _j5_http.HTTPConnection(host, port, timeout=seconds)
+        try:
+            try:
+                connection.connect()
+            except OSError as error:
+                raise _J5NotAsked(str(error))
+            with gate:
+                if state.get("abandoned"):
+                    raise _J5NotAsked("gave up before anything was sent")
+                state["sent"] = True
+            connection.request("POST", path, body=body, headers={
+                "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+            })
+            response = connection.getresponse()
+            if response.status != 200:
+                raise RuntimeError("HTTP %d" % response.status)
+            answer = response.read(_J5_ANSWER_LIMIT + 1)
+            if len(answer) > _J5_ANSWER_LIMIT:
+                raise RuntimeError("the answer is too large")
+            state["answer"] = answer
+        finally:
+            connection.close()
+    except BaseException as error:
+        state["error"] = error
+
+def _j5_text(value):
+    return value is None or isinstance(value, str)
+
+def _j5_number(value):
+    return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool))
+
+def _j5_is_result(name, value):
+    """Whether `value` is what tool `name` returns, down to the fields a hook reads.
+
+    The server answers a failed tool with {"error": ...} in place of a result,
+    and anything else that is well-formed but not a result must not be taken
+    for "nothing found" or reach the code that prints rows.
+    """
+    if not isinstance(value, dict) or "error" in value:
+        return False
+    if name in ("memory_search", "memory_recall"):
+        rows = value.get("results")
+        if not isinstance(rows, list):
+            return False
+        for row in rows:
+            if not isinstance(row, dict):
+                return False
+            if not all(_j5_text(row.get(key)) for key in ("id", "content", "type", "created_at", "updated_at")):
+                return False
+            if not all(_j5_number(row.get(key)) for key in ("score", "semantic_score", "lexical_score", "importance")):
+                return False
+            if not (row.get("tags") is None or isinstance(row.get("tags"), list)):
+                return False
+        return True
+    if name == "memory_store":
+        return isinstance(value.get("memory_id"), str) and value["memory_id"] != ""
+    return True
 
 def _j5_ask_server(name, arguments):
     address = _j5_urlparse.urlsplit(_j5_os.environ.get("J5_SERVER_URL") or "http://127.0.0.1:8787/mcp")
@@ -48,54 +113,36 @@ def _j5_ask_server(name, arguments):
         port = address.port or 80
     except ValueError:
         raise _J5NotAsked("not a usable port")
-    host = "127.0.0.1" if address.hostname == "localhost" else address.hostname
-    deadline = _j5_time.monotonic() + _J5_SERVER_SECONDS
-    # A plain connection to this host and port. It follows no redirect and
-    # uses no proxy, so the request cannot end up anywhere else.
-    connection = _j5_http.HTTPConnection(host, port, timeout=_J5_SERVER_SECONDS)
-    try:
-        try:
-            connection.connect()
-        except OSError as error:
-            raise _J5NotAsked(str(error))
-        connection.request(
-            "POST",
-            address.path or "/",
-            body=_j5_json.dumps({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                # The server checks arguments against the tool's schema, where
-                # a value that is not given is absent, never null.
-                "params": {"name": name, "arguments": {k: v for k, v in arguments.items() if v is not None}},
-            }).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
-        )
-        # Kept because the connection lets go of its socket once the answer
-        # says it is the last one on this connection, while reads still go
-        # through it.
-        sock = connection.sock
-        sock.settimeout(max(deadline - _j5_time.monotonic(), 0.001))
-        response = connection.getresponse()
-        if response.status != 200:
-            raise RuntimeError("HTTP %d" % response.status)
-        received = bytearray()
-        # The answer closes itself, and the socket with it, once it has been
-        # read to the end.
-        while not response.isclosed():
-            left = deadline - _j5_time.monotonic()
-            if left <= 0:
-                raise TimeoutError("the answer took too long")
-            sock.settimeout(left)
-            chunk = response.read1(65536)
-            if not chunk:
-                break
-            received += chunk
-            if len(received) > _J5_ANSWER_LIMIT:
-                raise RuntimeError("the answer is too large")
-    finally:
-        connection.close()
-    raw = received.decode("utf-8")
+    body = _j5_json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        # The server checks arguments against the tool's schema, where a value
+        # that is not given is absent, never null.
+        "params": {"name": name, "arguments": {k: v for k, v in arguments.items() if v is not None}},
+    }).encode("utf-8")
+    seconds = _j5_seconds()
+    state, gate = {}, _j5_threading.Lock()
+    worker = _j5_threading.Thread(
+        target=_j5_exchange,
+        args=("127.0.0.1" if address.hostname == "localhost" else address.hostname, port, address.path or "/", body, seconds, state, gate),
+        daemon=True,
+    )
+    worker.start()
+    # A time limit on each read would let an answer that trickles in hold the
+    # hook for as long as it lasts, so the limit is on the thread as a whole.
+    # Left behind, the thread ends with this process.
+    worker.join(seconds)
+    if worker.is_alive():
+        with gate:
+            state["abandoned"] = True
+            sent = state.get("sent")
+        if not sent:
+            raise _J5NotAsked("no connection within the time allowed")
+        raise TimeoutError("no complete answer within the time allowed")
+    if "error" in state:
+        raise state["error"]
+    raw = state["answer"].decode("utf-8")
     # The endpoint answers as plain JSON or as one server-sent event.
     if not raw.lstrip().startswith("{"):
         raw = "\n".join(line[5:].strip() for line in raw.splitlines() if line.startswith("data:"))
@@ -103,11 +150,7 @@ def _j5_ask_server(name, arguments):
     if result.get("isError"):
         raise RuntimeError("the server reported an error")
     value = _j5_json.loads(result["content"][0]["text"])
-    # The server answers a failed tool with {"error": ...} in place of a result.
-    if not isinstance(value, dict) or "error" in value:
-        raise RuntimeError("the tool failed: %r" % (value,))
-    key = _J5_RESULT_KEY.get(name)
-    if key is not None and (key not in value or (key == "results" and not isinstance(value[key], list))):
+    if not _j5_is_result(name, value):
         raise RuntimeError("not a result of %s" % name)
     return value
 

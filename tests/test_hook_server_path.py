@@ -41,12 +41,15 @@ class InProcessTools:
             "memory_recall": {"results": [ROW]},
             "memory_store": {"action": "inserted", "memory_id": "new"},
         }
+        self.errors: dict[str, Exception] = {}
         for name in self.results:
             mp.setattr(tools, f"tool_{name}", self._recorder(name))
 
     def _recorder(self, name: str):
         async def call(**kwargs: Any) -> Any:
             self.calls.append((name, kwargs))
+            if name in self.errors:
+                raise self.errors[name]
             return self.results[name]
         return call
 
@@ -164,6 +167,28 @@ def test_an_answer_that_is_not_a_result_falls_back_to_the_in_process_tool(
     assert "FOUNDROW" in _context(out)
 
 
+@pytest.mark.parametrize("answer", [
+    {"results": [None]},
+    {"results": ["a row"]},
+    {"results": [{"content": 5}]},
+    {"results": [{"content": "ok", "tags": "not-a-list"}]},
+    {"results": [{"content": "ok", "score": "high"}]},
+    {"results": "none"},
+], ids=["null-row", "text-row", "content-not-text", "tags-not-a-list", "score-not-a-number", "results-not-a-list"])
+@pytest.mark.parametrize(("hook", "env", "tool", "arguments"), LOOKUPS, ids=LOOKUP_IDS)
+def test_rows_that_are_not_memory_rows_fall_back_to_the_in_process_tool(
+    answer: dict[str, Any], hook: str, env: dict[str, str], tool: str, arguments: dict[str, Any],
+    server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
+) -> None:
+    """Anything a hook would trip over while printing must be turned away before it gets there."""
+    server.results[tool] = answer
+
+    out: str = _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
+
+    assert in_process.calls == [(tool, arguments)]
+    assert "FOUNDROW" in _context(out)
+
+
 def test_a_server_that_is_not_there_falls_back_to_the_in_process_tool(
     in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
 ) -> None:
@@ -215,21 +240,20 @@ def test_a_redirect_to_another_machine_is_not_followed(
     assert "FOUNDROW" in _context(out)
 
 
+@pytest.mark.parametrize("mode", ["drip", "drip-headers", "drip-chunks"])
 def test_an_answer_that_never_finishes_is_given_up_on(
-    server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
+    mode: str, server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
 ) -> None:
-    """The time allowed is for the whole answer. A slow trickle must not hold a hook for as long as it lasts."""
+    """The time allowed is for the whole exchange. A slow trickle must not hold a hook for as
+    long as it lasts, whether it is in the headers, the body or the framing of the body."""
     hook, env, tool, arguments = LOOKUPS[0]
-    server.mode = "drip"
-    server.drip_seconds = 4.0
-    source: str = hook_python(hook)
-    assert "_J5_SERVER_SECONDS = 5.0" in source
-    source = source.replace("_J5_SERVER_SECONDS = 5.0", "_J5_SERVER_SECONDS = 0.5")
+    server.mode = mode
+    server.drip_seconds = 3.0
 
     started: float = time.monotonic()
-    out: str = _run(source, monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
+    out: str = _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url, "J5_SERVER_TIMEOUT": "0.5"})
 
-    assert time.monotonic() - started < 2.5
+    assert time.monotonic() - started < 2.0
     assert in_process.calls == [(tool, arguments)]
     assert "FOUNDROW" in _context(out)
 
@@ -303,17 +327,20 @@ def test_precompact_with_no_server_does_both_in_process(
     assert WROTE in _context(out)
 
 
-@pytest.mark.parametrize("mode", ["garbage", "http-500", "null", "drip"])
+@pytest.mark.parametrize("mode", ["garbage", "http-500", "null", "drip", "no-id"])
 def test_precompact_does_not_write_twice_when_the_server_wrote_but_did_not_say_so(
     mode: str, server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
 ) -> None:
     server.results["memory_recall"] = {"results": []}
-    server.modes["memory_store"] = mode
+    if mode == "no-id":
+        server.results["memory_store"] = {"action": "inserted", "memory_id": None}
+    else:
+        server.modes["memory_store"] = mode
     server.drip_seconds = 2.0
     in_process.results["memory_recall"] = _a_floor_written_just_now()  # what a look afterwards finds
-    source: str = hook_python("precompact-enforce.sh").replace("_J5_SERVER_SECONDS = 5.0", "_J5_SERVER_SECONDS = 0.5")
 
-    out: str = _run(source, monkeypatch, capsys, PRECOMPACT_ENV | {"J5_SERVER_URL": server.url})
+    out: str = _run(hook_python("precompact-enforce.sh"), monkeypatch, capsys,
+                    PRECOMPACT_ENV | {"J5_SERVER_URL": server.url, "J5_SERVER_TIMEOUT": "0.5"})
 
     assert [call["name"] for call in server.calls] == ["memory_recall", "memory_store"]
     assert in_process.names() == ["memory_recall"]  # it looked; it did not write again
@@ -327,6 +354,20 @@ def test_precompact_writes_in_process_when_the_server_did_not_write(
     server.results["memory_recall"] = {"results": []}
     server.modes["memory_store"] = "http-500"
     in_process.results["memory_recall"] = {"results": []}
+
+    out: str = _run(hook_python("precompact-enforce.sh"), monkeypatch, capsys, PRECOMPACT_ENV | {"J5_SERVER_URL": server.url})
+
+    assert in_process.names() == ["memory_recall", "memory_store"]
+    assert WROTE in _context(out)
+
+
+def test_precompact_still_writes_when_it_cannot_look_for_the_floor(
+    server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
+) -> None:
+    """Not knowing is not a reason to leave a session with nothing to resume from."""
+    server.results["memory_recall"] = {"results": []}
+    server.modes["memory_store"] = "http-500"
+    in_process.errors["memory_recall"] = RuntimeError("lookup unavailable")
 
     out: str = _run(hook_python("precompact-enforce.sh"), monkeypatch, capsys, PRECOMPACT_ENV | {"J5_SERVER_URL": server.url})
 

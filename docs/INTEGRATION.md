@@ -112,6 +112,10 @@ A hook pipes a short Python script into the canonical container with `docker exe
 
 If the server cannot be asked, for any reason, the script calls the same tool in its own process instead. That is what every lookup did before: it loads the model first, which takes 6 to 7 seconds, and then prints the same result. A hook never goes silent because the server call failed.
 
+The server gets 5 seconds for the whole exchange, from connecting to the last byte of its answer. Past that the script stops waiting and falls back. `J5_SERVER_TIMEOUT`, set in the container's environment, changes the limit (0.1 to 60 seconds).
+
+The pre-compaction floor is the one write a hook makes, and a write cannot simply be made again. If the server was sent the floor and did not confirm it, the script first looks for a floor stored in the last minute, and writes one itself only when it finds none or cannot look. A session therefore always has a floor. In the rare case that the server's write lands after that look, there are two, and the engine keeps the newer one and archives the other, as it does for every repeated snapshot.
+
 Set `J5_SERVER_URL` if the server inside the container listens on another port. Only a loopback address is ever used; anything else is ignored and the script falls back.
 
 ### How hooks choose `project_dir`
