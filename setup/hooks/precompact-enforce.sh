@@ -52,20 +52,24 @@ def emit(payload):
     sys.stdout.write(json.dumps(payload))
     sys.stdout.flush()
 
-def saved_just_now(recall):
-    """Whether a recall holds a session-state stored in the last 120 seconds."""
-    now = datetime.now(timezone.utc)
-    for r in recall.get('results', []) or []:
-        tags = r.get('tags') or []
-        if 'session-state' in tags and 'precompact' in tags:
-            ca = r.get('created_at') or r.get('updated_at') or ''
-            try:
-                ts = datetime.fromisoformat(ca.replace('Z', '+00:00'))
-                if now - ts < timedelta(seconds=120):
-                    return True
-            except Exception:
-                continue
-    return False
+def floor_is_stored(cwd, stamp):
+    """Whether the project's newest session-state is the floor this run made.
+
+    Read straight from the database, the way the session-start hook reads it:
+    exact, with no model to load and nothing counted as read. `stamp` is this
+    run's written_at_utc, which no other floor carries, so a floor left by
+    another session of the project is not taken for this one.
+    """
+    from claude_memory.config import get_settings
+    from claude_memory.db import queries
+    from claude_memory.db.connection import get_connection
+    settings = get_settings()
+    conn = get_connection(settings.resolve_db_path(), settings.embedding_dim)
+    try:
+        row = queries.get_latest_session_state(conn, cwd)
+    finally:
+        conn.close()
+    return row is not None and stamp in (row['content'] or '')
 
 async def main():
     cwd = os.environ.get('NB_CWD', '') or ''
@@ -87,7 +91,18 @@ async def main():
             {"project_dir": cwd, "initial_context": 'session-state precompact', "top_k": 10},
             tools.tool_memory_recall,
         )
-        recent_save_found = saved_just_now(recall)
+        now = datetime.now(timezone.utc)
+        for r in recall.get('results', []) or []:
+            tags = r.get('tags') or []
+            if 'session-state' in tags and 'precompact' in tags:
+                ca = r.get('created_at') or r.get('updated_at') or ''
+                try:
+                    ts = datetime.fromisoformat(ca.replace('Z', '+00:00'))
+                    if now - ts < timedelta(seconds=120):
+                        recent_save_found = True
+                        break
+                except Exception:
+                    continue
     except Exception as e:
         # Recall failed — proceed to write floor as if nothing was saved.
         emit({"continue": True, "hookSpecificOutput": {"hookEventName": "PreCompact", "additionalContext": f"precompact-enforce: recall check failed ({e}). Compaction proceeds; next session may lack state."}})
@@ -100,6 +115,7 @@ async def main():
 
     # Write mechanical floor
     recent_files = [line for line in recent.split('|') if line.strip()]
+    stamp = datetime.now(timezone.utc).isoformat()
     # "cwd" records the checkout the session worked in, so a reader can tell
     # which worktree this floor came from. The memory itself is stored under
     # the project scope (NB_CWD), which every checkout of the repo shares.
@@ -115,7 +131,7 @@ async def main():
         "next_action": "Read CLAUDE.md, inspect git log/status, ask user for task context if unclear",
         "recent_git_status": recent_files,
         "written_by": "precompact-enforce.sh",
-        "written_at_utc": datetime.now(timezone.utc).isoformat(),
+        "written_at_utc": stamp,
     }
     store = {
         "content": json.dumps(floor, indent=2),
@@ -131,17 +147,18 @@ async def main():
             await j5_tool("memory_store", store, tools.tool_memory_store, repeatable=False)
         except Exception:
             # The server was sent the floor and did not confirm it. It may have
-            # stored it all the same, so look before writing again. The look
-            # and the write go in this process: the server is the thing that
-            # just failed. A session must always have a floor to resume from,
-            # so when the look fails too, or finds nothing, the floor is
-            # written here. If the server's own write then lands late, there
-            # are two: the engine keeps the newer one live and archives the
+            # stored it all the same, so look before writing again.
+            #
+            # A session must always have a floor to resume from, so the floor
+            # is written here whenever the look does not find it. That leaves
+            # two ways to end with two floors, both of them cases where this
+            # process cannot know better: the server's own write lands after
+            # the look, or the look itself cannot be made (an unreadable
+            # database, or a server package older than the reader it uses).
+            # The engine then keeps the newer floor live and archives the
             # other, which is what it does with every repeated snapshot.
             try:
-                already = saved_just_now(await tools.tool_memory_recall(
-                    project_dir=cwd, initial_context='session-state precompact', top_k=10,
-                ))
+                already = floor_is_stored(cwd, stamp)
             except Exception:
                 already = False
             if not already:

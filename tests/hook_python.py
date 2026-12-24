@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,9 @@ class StubMemoryServer:
       the framing of a chunked body
 
     A result of any shape can be served by putting it in ``results``.
+    ``on_call``, when set, is called with each tool name and its arguments
+    before the answer goes out: what the server did with the call, whatever it
+    then says about it.
     """
 
     def __init__(self) -> None:
@@ -65,6 +69,7 @@ class StubMemoryServer:
         self.mode: str = "event"
         self.modes: dict[str, str] = {}
         self.drip_seconds: float = 3.0
+        self.on_call: Callable[[Any, dict[str, Any]], None] | None = None
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -75,6 +80,8 @@ class StubMemoryServer:
                 params: dict[str, Any] = message.get("params") or {}
                 name: Any = params.get("name")
                 stub.calls.append({"name": name, "arguments": params.get("arguments")})
+                if stub.on_call is not None:
+                    stub.on_call(name, params.get("arguments") or {})
                 mode: str = stub.modes.get(name, stub.mode)
 
                 if mode == "http-500":
