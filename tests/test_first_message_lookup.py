@@ -9,7 +9,6 @@ query) is covered end to end in ``test_hook_contracts.py``.
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -20,17 +19,15 @@ import pytest
 from claude_memory.db import queries
 from claude_memory.mcp import tools
 
+from tests.hook_python import StubMemoryServer, hook_python
+
 HOOK: Path = Path(__file__).parents[1] / "setup" / "hooks" / "user-prompt-correction.sh"
 HEADER: str = "# Memories matching this session's first message"
 CHECKPOINT_TAGS: tuple[str, ...] = ("session-state", "kind:session-state", "precompact")
-WEIGHTS: tuple[str, ...] = ("MEMORY_BETA", "MEMORY_GAMMA", "MEMORY_DELTA")
 
 
 def _lookup_source() -> str:
-    lines: list[str] = HOOK.read_text(encoding="utf-8").splitlines()
-    start: int = next(i for i, ln in enumerate(lines) if "<<'FIRSTPY'" in ln)
-    end: int = next(i for i in range(start + 1, len(lines)) if lines[i] == "FIRSTPY")
-    return "\n".join(lines[start + 1 : end])
+    return hook_python(HOOK.name, marker="FIRSTPY")
 
 
 def _row(id: str, type: str, content: str, *, tags: list[str] | None = None,
@@ -74,14 +71,10 @@ class Lookup:
         self.mp = mp
         self.rows: list[dict[str, Any]] = []
         self.calls: list[dict[str, Any]] = []
-        self.weights_at_call: dict[str, str | None] = {}
         self.error: Exception | None = None
-        for name in WEIGHTS:  # the lookup sets these; registering them here restores them afterwards
-            mp.delenv(name, raising=False)
 
         async def _search(**kwargs: Any) -> dict[str, Any]:
             self.calls.append(kwargs)
-            self.weights_at_call = {name: os.environ.get(name) for name in WEIGHTS}
             if self.error is not None:
                 raise self.error
             return {"results": self.rows[: kwargs["top_k"]]}
@@ -121,11 +114,39 @@ def test_the_search_is_scoped_to_the_project_and_uses_the_message(lookup: Lookup
     assert lookup.calls[0]["project_dir"] == "Z:/proj/app"
 
 
-def test_the_engine_is_asked_to_rank_by_match_alone(lookup: Lookup, capsys) -> None:
-    """Recency of reads, read counts and importance put the same old rows first whatever the message says."""
-    lookup.rows = [_row("a", "lesson", "ROW")]
-    lookup.run(capsys)
-    assert lookup.weights_at_call == {"MEMORY_BETA": "0", "MEMORY_GAMMA": "0", "MEMORY_DELTA": "0"}
+def test_the_lookup_asks_the_running_server(lookup: Lookup, capsys) -> None:
+    with StubMemoryServer() as server:
+        server.results["memory_search"] = {"results": [_row("s", "lesson", "FROMSERVER")]}
+        lookup.mp.setenv("J5_SERVER_URL", server.url)
+        text: str = lookup.run(capsys, query="port the importer", cwd="Z:/proj/app")
+
+    assert server.calls == [{"name": "memory_search", "arguments": {"query": "port the importer", "project_dir": "Z:/proj/app", "top_k": 10}}]
+    assert lookup.calls == []  # the model-loading path was not taken
+    assert "FROMSERVER" in text
+
+
+def test_the_lookup_prints_the_same_by_either_path(lookup: Lookup, capsys) -> None:
+    lookup.rows = [_row("c", "project", "OLDCHECKPOINT", tags=["session-state"]), _row("a", "lesson", "ROWA"),
+                   _row("w", "lesson", "LOOSEMATCH", similarity=0.1), _row("b", "project", "ROWB")]
+    in_this_process: str = lookup.run(capsys)
+    with StubMemoryServer() as server:
+        server.results["memory_search"] = {"results": lookup.rows}
+        lookup.mp.setenv("J5_SERVER_URL", server.url)
+        through_server: str = lookup.run(capsys)
+
+    assert through_server == in_this_process
+    assert "ROWA" in through_server
+
+
+def test_the_lookup_falls_back_when_the_server_fails(lookup: Lookup, capsys) -> None:
+    lookup.rows = [_row("a", "lesson", "INPROCESSROW")]
+    with StubMemoryServer() as server:
+        server.mode = "http-500"
+        lookup.mp.setenv("J5_SERVER_URL", server.url)
+        text: str = lookup.run(capsys)
+
+    assert len(lookup.calls) == 1
+    assert "INPROCESSROW" in text
 
 
 @pytest.mark.parametrize("tag", CHECKPOINT_TAGS)

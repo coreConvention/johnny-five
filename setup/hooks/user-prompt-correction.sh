@@ -19,8 +19,9 @@
 # in hand any hook gets to see: the session-start hook runs before it exists.
 #   - Every later message costs one file test, done by bash itself, and no
 #     call into the container.
-#   - The engine is asked for the rows that best match the message. Session
-#     checkpoints and loosely related rows are left out; at most 5 are shown.
+#   - The running memory server is asked for the 10 rows it ranks highest
+#     for the message. Session checkpoints and loosely related rows are left
+#     out; at most 5 are shown.
 
 set +e  # degrade gracefully; never block the user
 
@@ -28,6 +29,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/j5-runtime.sh
 source "$SCRIPT_DIR/lib/j5-runtime.sh"
 j5_load_payload
+
+# With a runtime library that predates the server path, call the tool in this
+# process as before.
+: "${J5_SERVER_TOOL_PY:=async def j5_tool(name, arguments, in_process): return await in_process(**arguments)}"
 
 # Parse prompt + cwd + session_id. Python is the portable JSON tool here.
 parsed="$(j5_payload_fields prompt cwd session_id)"
@@ -159,16 +164,13 @@ except Exception:
         export NB_CWD="$(j5_project_cwd "$FM_CWD")"
         export NB_QUERY="$FM_QUERY"
 
-        output="$(docker exec -i -e NB_CWD -e NB_QUERY johnny-five python - <<'FIRSTPY' 2>/dev/null
+        IFS= read -r -d '' FIRST_PY <<'FIRSTPY'
 import asyncio, json, os, sys
 
-# Rank this one lookup by how well a row matches the message: semantic
-# similarity plus keyword overlap. The engine's usual score also counts how
-# recently and how often a row was read and how important it was marked. Those
-# terms put the same long-standing rows first whatever the message says, which
-# is the fault this lookup exists to get around (issue #65). These are the
-# engine's own documented settings; set here, they apply to this process only.
-os.environ.update({'MEMORY_BETA': '0', 'MEMORY_GAMMA': '0', 'MEMORY_DELTA': '0'})
+# The rows come back in the engine's usual order, which also counts how
+# recently and how often a row was read and how important it was marked. The
+# lookup goes to the running server, and the server ranks every call with the
+# weights it read at start: it has no way to rank one call by match alone.
 
 # A `project` row with one of these tags is a session checkpoint. The newest
 # is printed in full at session start and the others are older versions of the
@@ -200,7 +202,11 @@ async def main():
     # never becomes a notice in front of the user's first message.
     try:
         from claude_memory.mcp.tools import tool_memory_search
-        result = await tool_memory_search(query=query, project_dir=cwd, top_k=ROWS_ASKED)
+        result = await j5_tool(
+            "memory_search",
+            {"query": query, "project_dir": cwd, "top_k": ROWS_ASKED},
+            tool_memory_search,
+        )
     except Exception:
         return
 
@@ -233,7 +239,9 @@ async def main():
 
 asyncio.run(main())
 FIRSTPY
-)"
+
+        output="$(docker exec -i -e NB_CWD -e NB_QUERY -e J5_SERVER_URL johnny-five python - <<< "$J5_SERVER_TOOL_PY
+$FIRST_PY" 2>/dev/null)"
         if [ $? -eq 0 ] && [ -n "$output" ]; then
             printf '%s' "$output"
         fi
@@ -255,10 +263,6 @@ fi
 CWD="$(j5_project_cwd "$CWD")"
 export NB_CWD="$CWD"
 export NB_QUERY="$(printf '%s' "$PROMPT" | head -c 300)"
-
-# With a runtime library that predates the server path, call the tool in this
-# process as before.
-: "${J5_SERVER_TOOL_PY:=async def j5_tool(name, arguments, in_process): return await in_process(**arguments)}"
 
 IFS= read -r -d '' HOOK_PY <<'PYEOF'
 import asyncio, json, os, sys

@@ -442,9 +442,8 @@ _FAKE_ENGINE = '''
 import json, os
 
 async def tool_memory_search(**kwargs):
-    weights = {name: os.environ.get(name) for name in ("MEMORY_BETA", "MEMORY_GAMMA", "MEMORY_DELTA")}
     with open(os.environ["J5_TEST_SEARCHES"], "a", encoding="utf-8") as log:
-        log.write(json.dumps({"kwargs": kwargs, "weights": weights}) + "\\n")
+        log.write(json.dumps({"kwargs": kwargs}) + "\\n")
     return {"results": json.loads(os.environ["J5_TEST_ROWS"])}
 '''
 
@@ -466,7 +465,7 @@ docker() {
             shift
         done
         (
-            for name in NB_CWD NB_QUERY; do
+            for name in NB_CWD NB_QUERY J5_SERVER_URL; do
                 case "$forwarded" in *" $name "*) ;; *) unset "$name" ;; esac
             done
             PYTHONPATH="$J5_TEST_ENGINE" python -
@@ -560,7 +559,6 @@ def test_first_message_is_looked_up_with_the_users_own_words(tmp_path: Path) -> 
     [search] = hook.searches()
     assert search["kwargs"]["query"] == "Port the importer to the new schema"
     assert Path(search["kwargs"]["project_dir"]).resolve() == hook.cwd.resolve()
-    assert search["weights"] == {"MEMORY_BETA": "0", "MEMORY_GAMMA": "0", "MEMORY_DELTA": "0"}
 
 
 def test_later_messages_are_not_looked_up(tmp_path: Path) -> None:
