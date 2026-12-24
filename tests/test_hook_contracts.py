@@ -281,6 +281,57 @@ def test_integration_documentation_local_links_resolve(document: Path) -> None:
         assert (document.parent / target).resolve().exists(), f"broken link in {document}: {link}"
 
 
+# A hook copied without the runtime library it loads exits 0 and prints nothing,
+# so an install that follows such steps fails silently (issue #62).
+
+_HOOK_COPY = re.compile(
+    r"^\s*cp\s+(?P<sources>setup/hooks/\S+(?:\s+setup/hooks/\S+)*)\s+(?P<dest>~/\.claude/hooks\S*)\s*$",
+    re.MULTILINE,
+)
+
+
+def _files_a_document_installs(text: str) -> set[str]:
+    """Paths under the hooks directory that the document's `cp` lines create."""
+    installed: set[str] = set()
+    for match in _HOOK_COPY.finditer(text):
+        folder = match["dest"].removeprefix("~/.claude/hooks").strip("/")
+        for source in match["sources"].split():
+            installed.add("/".join(part for part in (folder, Path(source).name) if part))
+    return installed
+
+
+def _files_a_hook_loads(hook: Path) -> set[str]:
+    """The runtime files a hook loads from beside itself."""
+    text = hook.read_text(encoding="utf-8")
+    loaded = set(re.findall(r'source "\$SCRIPT_DIR/(lib/[\w.-]+)"', text))
+    loaded |= {f"{name}.js" for name in re.findall(r"require\('\./(lib/[\w-]+)'\)", text)}
+    return loaded
+
+
+@pytest.mark.parametrize("hook_name", HOOK_FILES)
+def test_every_hook_loads_a_runtime_library_that_exists(hook_name: str) -> None:
+    loaded = _files_a_hook_loads(HOOKS_DIR / hook_name)
+
+    assert loaded
+    for name in loaded:
+        assert (HOOKS_DIR / name).is_file()
+
+
+def test_the_manual_install_steps_are_read_as_installing_hooks() -> None:
+    installed = _files_a_document_installs((ROOT / "docs" / "INTEGRATION.md").read_text(encoding="utf-8"))
+
+    assert set(HOOK_FILES) <= installed
+
+
+@pytest.mark.parametrize("document", DOCUMENTATION_FILES, ids=lambda path: path.name)
+def test_documented_hook_install_copies_what_the_hooks_load(document: Path) -> None:
+    installed = _files_a_document_installs(document.read_text(encoding="utf-8"))
+
+    for hook_name in sorted(installed & set(HOOK_FILES)):
+        missing = _files_a_hook_loads(HOOKS_DIR / hook_name) - installed
+        assert not missing, f"{document.name} installs {hook_name} without {sorted(missing)}"
+
+
 def test_stop_hook_emits_valid_block_json(tmp_path: Path) -> None:
     payload = _fixture("codex-stop.json")
     state_dir = tmp_path / "hooks" / "state"
