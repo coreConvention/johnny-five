@@ -542,6 +542,9 @@ pip install -e ".[dev]"
 # Run tests
 pytest
 
+# Run the whole suite in parallel, from any checkout or git worktree, with any Python
+python tests/run_suite.py
+
 # Run tests with coverage
 pytest --cov=claude_memory
 ```
