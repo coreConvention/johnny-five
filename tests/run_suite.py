@@ -115,8 +115,13 @@ def find_python(root: Path) -> tuple[Path | None, list[str]]:
 
 
 def process_count() -> int:
-    """A quarter of the cores, at most 8: the hook tests start shells of their own and have time limits."""
-    return int(os.environ.get(PROCESSES_ENV) or min(8, max(1, (os.cpu_count() or 1) // 4)))
+    """A quarter of the cores, at most 3.
+
+    More is hardly faster and less reliable. The hook tests start many shells and
+    some have a 10 second limit. On a 32-core Windows machine one of them took 3
+    seconds with 3 processes and 12 to 16 with 8, for a suite of 79 and about 70.
+    """
+    return int(os.environ.get(PROCESSES_ENV) or min(3, max(1, (os.cpu_count() or 1) // 4)))
 
 
 def remove_tree(folder: Path) -> None:
