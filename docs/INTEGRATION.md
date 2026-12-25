@@ -136,13 +136,15 @@ Repositories whose git directory is not a `.git` folder in the main checkout (ba
 
 ### Installation
 
-1. **Copy the scripts** into your global hooks directory:
+1. **Copy the scripts** into your global hooks directory, with the runtime library they load:
    ```bash
-   mkdir -p ~/.claude/hooks
+   mkdir -p ~/.claude/hooks/lib
    cp setup/hooks/precompact-enforce.sh ~/.claude/hooks/
    cp setup/hooks/session-start-recall.sh ~/.claude/hooks/
+   cp setup/hooks/lib/j5-runtime.sh setup/hooks/lib/j5-runtime.js ~/.claude/hooks/lib/
    chmod +x ~/.claude/hooks/*.sh
    ```
+   Every hook loads `lib/j5-runtime.sh` or `lib/j5-runtime.js` from the folder it is installed in. Without them a hook exits quietly and prints nothing.
 2. **Replace (or merge)** your `~/.claude/settings.json` hooks with [`setup/hooks.json.enforced.snippet`](../setup/hooks.json.enforced.snippet). The key additions:
    - `SessionStart` command hook points to `session-start-recall.sh`.
    - `PreCompact` is a two-hook chain: existing prompt + new command.
@@ -184,7 +186,7 @@ Two more command-type hooks:
 
 ### Installation
 
-1. **Copy the scripts**:
+1. **Copy the scripts**. They load the `lib/` files copied in the Tier 2 step:
    ```bash
    cp setup/hooks/user-prompt-correction.sh ~/.claude/hooks/
    cp setup/hooks/tool-failure-tracker.js ~/.claude/hooks/
@@ -242,7 +244,7 @@ Three hooks turn the search-first rule from advisory into mandatory:
 
 ### Installation
 
-1. **Copy the scripts**:
+1. **Copy the scripts**. They load the `lib/` files copied in the Tier 2 step:
    ```bash
    cp setup/hooks/memory-context-inject.sh ~/.claude/hooks/
    cp setup/hooks/memory-discipline-track.js ~/.claude/hooks/
