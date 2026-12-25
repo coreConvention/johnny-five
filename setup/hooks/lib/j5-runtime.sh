@@ -76,9 +76,16 @@ def _j5_text(value):
     return value is None or isinstance(value, str)
 
 def _j5_number(value):
-    # Within a range a hook can print with two decimals: not NaN, not an
-    # infinity, and not an integer too large to format as a float.
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and -1e9 < value < 1e9
+    # A number a hook can print with two decimals. Scoring weights have no
+    # upper limit, so neither has a score: the one thing turned away is an
+    # integer too large to format as a float.
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        float(value)
+    except OverflowError:
+        return False
+    return True
 
 def _j5_is_result(name, value):
     """Whether `value` is what tool `name` returns, down to the fields a hook reads.

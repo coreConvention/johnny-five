@@ -156,6 +156,21 @@ def test_a_lookup_prints_the_same_by_either_path(
     assert in_process.calls == [(tool, arguments)]
 
 
+@pytest.mark.parametrize("score", [1e12, 10**15, float("inf")], ids=["large-float", "large-integer", "infinity"])
+@pytest.mark.parametrize(("hook", "env", "tool", "arguments"), LOOKUPS, ids=LOOKUP_IDS)
+def test_any_score_a_hook_can_print_is_taken_from_the_server(
+    score: float, hook: str, env: dict[str, str], tool: str, arguments: dict[str, Any],
+    server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
+) -> None:
+    """Scoring weights have no upper limit, so neither has a score. Only one that cannot be formatted is turned away."""
+    server.results[tool] = {"results": [ROW | {"score": score}]}
+
+    out: str = _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
+
+    assert in_process.calls == []  # a second lookup would also count the rows as read twice
+    assert "FOUNDROW" in _context(out)
+
+
 @pytest.mark.parametrize(("hook", "env", "tool", "arguments"), LOOKUPS, ids=LOOKUP_IDS)
 @pytest.mark.parametrize("mode", ["http-500", "garbage", "tool-error", "null", "empty", "list"])
 def test_an_answer_that_is_not_a_result_falls_back_to_the_in_process_tool(
