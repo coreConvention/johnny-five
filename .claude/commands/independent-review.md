@@ -63,8 +63,9 @@ machine makes them fail.
 
 ## 5. Read the answer
 
-- The `Suite:` line above the verdict must carry the same counts and commit as yours. A test it
-  names as skipped, with the reason, is the only difference that is fine.
+- The `Suite:` line above the verdict must carry the same commit and counts as yours. Two differences
+  are fine: a test it names as skipped, with the reason, and a hook test that timed out and passed
+  when the reviewer ran it again by itself.
 - No such line, or `NOT RUN` or `NOT COMPLETE`: the tests were not checked, whatever the verdict
   says. Fix the cause and review again, or say so where you report the result.
 
