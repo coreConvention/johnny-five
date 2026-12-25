@@ -84,6 +84,34 @@ def test_a_process_that_dies_quietly_is_not_a_pass(tmp_path: Path) -> None:
     assert last_line(result).startswith("Suite: NOT COMPLETE")
 
 
+def test_a_run_ended_early_with_exit_code_zero_is_not_a_pass(tmp_path: Path) -> None:
+    root: Path = make_project(
+        tmp_path / "p",
+        test_a=(
+            "import pytest\n"
+            "@pytest.mark.parametrize('n', range(24))\n"
+            "def test_n(n):\n"
+            "    if n in (12, 13, 14): pytest.exit('enough', returncode=0)\n"
+            "    assert n < 15\n"
+        ),
+    )
+
+    result = run(root)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert last_line(result).startswith("Suite: NOT COMPLETE: 12 tests have no result")
+
+
+def test_a_temp_folder_that_cannot_be_removed_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with monkeypatch.context() as patched:
+        patched.setattr(shutil, "rmtree", lambda folder, **_: None)
+        run_suite.remove_tree(tmp_path)
+
+    assert str(tmp_path) in capsys.readouterr().out
+
+
 def test_an_empty_suite_is_not_a_pass(tmp_path: Path) -> None:
     result = run(make_project(tmp_path / "p", test_a="X = 1\n"))
 

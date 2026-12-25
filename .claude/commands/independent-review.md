@@ -58,6 +58,9 @@ On Windows add `-c 'windows.sandbox="elevated"'`. The first line keeps your MCP 
 apps, hooks and plugins out of the review: with them the reviewer can act in your accounts and
 read notes the author left. A launcher of your own works too, if it does the same.
 
+Run one review at a time and nothing heavy beside it. The hook tests have time limits, and a busy
+machine makes them fail.
+
 ## 5. Read the answer
 
 - The `Suite:` line above the verdict must carry the same counts and commit as yours. A test it

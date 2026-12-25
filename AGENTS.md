@@ -18,6 +18,9 @@ Directly above your verdict, write:
 2. Every failed test, and whether this change causes the failure. One that it causes is a finding.
 3. Every skipped test, with the reason the script printed.
 
+The hook tests start real shells and have time limits, so a busy machine can make one time out. Run
+a test that timed out again by itself, `python tests/run_suite.py <file>::<test>`, and give both results.
+
 If the line says `NOT RUN` or `NOT COMPLETE`, or you could not start the script, write that and the
 reason in the same place, and do not give a verdict that calls the change clean. Reading the diff
 does not replace the run: most of the hook behaviour here only shows when a hook actually runs.

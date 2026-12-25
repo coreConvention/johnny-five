@@ -49,6 +49,7 @@ def pytest_collection_modifyitems(config: Any, items: list[Any]) -> None:
     chosen: set[int] = {id(item) for item in mine}
     config.hook.pytest_deselected(items=[item for item in items if id(item) not in chosen])
     whole_suite: str = "\n".join(item.nodeid for item in items)
+    _share["mine"] = [item.nodeid for item in mine]
     _share["suite"] = hashlib.sha256(whole_suite.encode("utf-8")).hexdigest()
     items[:] = mine
 
@@ -122,6 +123,8 @@ def remove_tree(folder: Path) -> None:
             pass
 
     shutil.rmtree(folder, onexc=make_writable)
+    if folder.exists():
+        print(f"Note: {folder} could not be removed completely.")
 
 
 def run_shares(command: list[str], root: Path, env: dict[str, str], scratch: Path, count: int) -> tuple[int, str]:
@@ -144,6 +147,7 @@ def run_shares(command: list[str], root: Path, env: dict[str, str], scratch: Pat
     outcomes: dict[str, set[str]] = {name: set() for name in OUTCOMES}
     reasons: dict[str, str] = {}
     suites: set[str] = set()
+    expected: set[str] = set()
     problems: list[str] = []
     for index, code in enumerate(codes):
         result_file: Path = scratch / f"{index}.json"
@@ -156,6 +160,7 @@ def run_shares(command: list[str], root: Path, env: dict[str, str], scratch: Pat
             continue
         share: dict[str, Any] = json.loads(result_file.read_text(encoding="utf-8"))
         suites.add(share["suite"])
+        expected.update(share["mine"])
         reasons.update(share["reasons"])
         for name in OUTCOMES:
             outcomes[name].update(share["outcomes"][name])
@@ -163,6 +168,10 @@ def run_shares(command: list[str], root: Path, env: dict[str, str], scratch: Pat
     # seen different lists, some tests could have run twice and others not at all.
     if len(suites) > 1:
         problems.append("the processes did not collect the same tests")
+    # A test can end the run early and still have pytest exit with 0.
+    silent: set[str] = expected.difference(*outcomes.values())
+    if silent and not problems:
+        problems.append(f"{len(silent)} tests have no result")
     if not problems and not any(outcomes.values()):
         problems.append("no tests were found")
 
