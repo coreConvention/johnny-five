@@ -17,12 +17,17 @@ j5_load_payload() {
     J5_PAYLOAD="$(cat)"
 }
 
+# Host-side Python helpers run with -I. The hooks run inside the session's
+# project, and without it Python puts that folder first on its import path, so
+# a file there named like a standard module would be imported in place of the
+# real one (issue #69). -I also ignores the PYTHON* variables, so a helper that
+# handles text reads and writes bytes as UTF-8 itself.
 j5_payload_fields() {
-    printf '%s' "$J5_PAYLOAD" | python -c '
+    printf '%s' "$J5_PAYLOAD" | python -I -c '
 import json, sys
 
 try:
-    payload = json.load(sys.stdin)
+    payload = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
     values = []
     for field in sys.argv[1:]:
         value = payload
@@ -31,9 +36,9 @@ try:
         if isinstance(value, (dict, list)):
             value = json.dumps(value, separators=(",", ":"))
         values.append(str(value or ""))
-    print("\x1f".join(values))
+    sys.stdout.buffer.write(("\x1f".join(values) + "\n").encode("utf-8", "replace"))
 except Exception:
-    print("")
+    sys.stdout.buffer.write(b"\n")
 ' "$@" 2>/dev/null
 }
 
@@ -142,7 +147,7 @@ j5_require_canonical_container() {
 }
 
 j5_emit_context() {
-    python -c '
+    python -I -c '
 import json, sys
 print(json.dumps({
     "hookSpecificOutput": {

@@ -114,7 +114,7 @@ TTL_SEC=300  # 5 minutes — long enough to suppress consecutive edits, short
 NOW=$(date +%s)
 
 if [ -f "$CACHE_FILE" ]; then
-    last_seen=$(python -c "
+    last_seen=$(python -I -c "
 import json, sys
 try:
     with open(sys.argv[1]) as f:
@@ -133,7 +133,7 @@ except Exception:
 fi
 
 # Update cache (best-effort)
-python -c "
+python -I -c "
 import json, sys, os
 path = sys.argv[1]
 key = sys.argv[2]
