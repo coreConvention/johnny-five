@@ -99,7 +99,26 @@ def test_a_run_ended_early_with_exit_code_zero_is_not_a_pass(tmp_path: Path) -> 
     result = run(root)
 
     assert result.returncode == 2, result.stdout + result.stderr
-    assert last_line(result).startswith("Suite: NOT COMPLETE: 12 tests have no result")
+    assert last_line(result).startswith("Suite: NOT COMPLETE: 12 tests did not finish")
+
+
+def test_a_run_ended_in_a_teardown_is_not_a_pass(tmp_path: Path) -> None:
+    root: Path = make_project(
+        tmp_path / "p",
+        test_a=(
+            "import pytest\n"
+            "@pytest.fixture\n"
+            "def interrupted():\n"
+            "    yield\n"
+            "    pytest.exit('enough', returncode=0)\n"
+            "def test_one(interrupted): pass\n"
+        ),
+    )
+
+    result = run(root)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert last_line(result).startswith("Suite: NOT COMPLETE: 1 tests did not finish")
 
 
 def test_a_temp_folder_that_cannot_be_removed_is_named(

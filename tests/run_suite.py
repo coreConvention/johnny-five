@@ -49,9 +49,14 @@ def pytest_collection_modifyitems(config: Any, items: list[Any]) -> None:
     chosen: set[int] = {id(item) for item in mine}
     config.hook.pytest_deselected(items=[item for item in items if id(item) not in chosen])
     whole_suite: str = "\n".join(item.nodeid for item in items)
-    _share["mine"] = [item.nodeid for item in mine]
+    _share["unfinished"] = [item.nodeid for item in mine]
     _share["suite"] = hashlib.sha256(whole_suite.encode("utf-8")).hexdigest()
     items[:] = mine
+
+
+def pytest_runtest_logfinish(nodeid: str) -> None:
+    """Called once a test's setup, body and teardown are all over."""
+    _share["unfinished"].remove(nodeid)
 
 
 def pytest_terminal_summary(terminalreporter: Any) -> None:
@@ -147,7 +152,7 @@ def run_shares(command: list[str], root: Path, env: dict[str, str], scratch: Pat
     outcomes: dict[str, set[str]] = {name: set() for name in OUTCOMES}
     reasons: dict[str, str] = {}
     suites: set[str] = set()
-    expected: set[str] = set()
+    unfinished: list[str] = []
     problems: list[str] = []
     for index, code in enumerate(codes):
         result_file: Path = scratch / f"{index}.json"
@@ -160,7 +165,7 @@ def run_shares(command: list[str], root: Path, env: dict[str, str], scratch: Pat
             continue
         share: dict[str, Any] = json.loads(result_file.read_text(encoding="utf-8"))
         suites.add(share["suite"])
-        expected.update(share["mine"])
+        unfinished += share["unfinished"]
         reasons.update(share["reasons"])
         for name in OUTCOMES:
             outcomes[name].update(share["outcomes"][name])
@@ -169,9 +174,8 @@ def run_shares(command: list[str], root: Path, env: dict[str, str], scratch: Pat
     if len(suites) > 1:
         problems.append("the processes did not collect the same tests")
     # A test can end the run early and still have pytest exit with 0.
-    silent: set[str] = expected.difference(*outcomes.values())
-    if silent and not problems:
-        problems.append(f"{len(silent)} tests have no result")
+    if unfinished:
+        problems.append(f"{len(unfinished)} tests did not finish")
     if not problems and not any(outcomes.values()):
         problems.append("no tests were found")
 
