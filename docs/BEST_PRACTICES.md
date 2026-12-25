@@ -151,7 +151,7 @@ J5's biggest divergence from the literature is its client hook integration. The 
 |---|---|---|
 | `session-start-recall.sh` | `SessionStart` | Auto-injects relevant memories as `# Resume Context` |
 | `precompact-enforce.sh` | `PreCompact` (command) | Mechanical floor if Claude didn't store rich state |
-| `user-prompt-correction.sh` | `UserPromptSubmit` | Auto-search J5 on correction signals |
+| `user-prompt-correction.sh` | `UserPromptSubmit` | Auto-search J5 on correction signals, and once with a session's first message |
 | `tool-failure-tracker.js` | `PostToolUse` | Advise `memory_search` after 3 same-signature failures |
 
 The combined effect: **memory becomes invisible to Claude in the best way.** Claude doesn't need to remember to call `memory_recall` at session start — it just shows up in the system prompt. Claude doesn't need to remember to search on corrections — the hook does it. Claude *does* still need to remember to store, but the prompt-type compaction hook nudges that, and the command-type fallback writes a mechanical floor if Claude misses the cue.

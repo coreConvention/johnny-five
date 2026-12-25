@@ -22,6 +22,7 @@ from claude_memory.lifecycle.dedup import store_with_dedup
 from claude_memory.mcp import tools
 
 from tests.conftest import _TEST_SCHEMA_SQL, MockEncoder, every_row_is_near
+from tests.hook_python import StubMemoryServer, hook_python
 
 HOOK: Path = Path(__file__).parents[1] / "setup" / "hooks" / "session-start-recall.sh"
 CWD: str = "Z:/proj/app"
@@ -29,10 +30,7 @@ HDR: str = "## Last session-state"
 
 
 def _hook_source() -> str:
-    lines: list[str] = HOOK.read_text(encoding="utf-8").splitlines()
-    start: int = next(i for i, ln in enumerate(lines) if "<<'PYEOF'" in ln)
-    end: int = next(i for i in range(start + 1, len(lines)) if lines[i] == "PYEOF")
-    return "\n".join(lines[start + 1 : end])
+    return hook_python(HOOK.name)
 
 
 def _rr(id: str, type: str, content: str, tags: list[str] | None = None) -> dict[str, Any]:
@@ -407,3 +405,54 @@ def test_resume_shows_newest_of_repeated_snapshot_stores(hook: Harness, capsys) 
     assert f"{HDR}  ({label}, importance 7.0)\n```\nSNAPSHOT-2\n```" in text
     assert "SNAPSHOT-0" not in text
     assert "SNAPSHOT-1" not in text
+
+
+# ---------------------------------------------------------------------------
+# The recall goes to the memory server that is already running (issue #68).
+# The session-state lookup stays a direct read of the database: the server has
+# no tool for it.
+# ---------------------------------------------------------------------------
+
+
+def test_recall_asks_the_running_server(hook: Harness, capsys) -> None:
+    hook.seed("2026-09-29T20:30:00+00:00", content="Porting the importer")
+    with StubMemoryServer() as server:
+        server.results["memory_recall"] = {"results": [_rr("s1", "lesson", "FROMSERVER")]}
+        hook.mp.setenv("J5_SERVER_URL", server.url)
+        text: str = hook.run(capsys)
+
+    assert server.calls == [{
+        "name": "memory_recall",
+        "arguments": {"project_dir": CWD, "initial_context": "Porting the importer", "top_k": 40},
+    }]
+    assert hook.calls == []  # the model-loading path was not taken
+    assert "- FROMSERVER" in text
+    assert f"{HDR}  (2026-09-29 20:30 UTC, importance 7.5)" in text
+
+
+def test_session_start_prints_the_same_by_either_path(hook: Harness, capsys) -> None:
+    rows = [_rr("c1", "project", "OLDCHECKPOINT", ["session-state"]), _rr("p1", "project", "PROJECTROW"),
+            _rr("l1", "lesson", "LESSONROW"), _rr("f1", "feedback", "PREFERENCEROW")]
+    hook.seed("2026-09-29T20:30:00+00:00", content="Porting the importer")
+    hook.results = rows
+    in_this_process: str = hook.run(capsys)
+    with StubMemoryServer() as server:
+        server.results["memory_recall"] = {"results": rows}
+        hook.mp.setenv("J5_SERVER_URL", server.url)
+        through_server: str = hook.run(capsys)
+
+    assert through_server == in_this_process
+    assert "LESSONROW" in through_server
+
+
+@pytest.mark.parametrize("mode", ["http-500", "garbage", "tool-error"])
+def test_recall_falls_back_when_the_server_fails(hook: Harness, capsys, mode: str) -> None:
+    with StubMemoryServer() as server:
+        server.mode = mode
+        hook.mp.setenv("J5_SERVER_URL", server.url)
+        text: str = hook.run(capsys)
+
+    assert len(server.calls) == 1
+    assert [call["top_k"] for call in hook.calls] == [40]
+    assert "## Top lessons for this project" in text
+

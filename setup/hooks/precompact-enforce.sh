@@ -40,13 +40,36 @@ fi
 
 # Ask johnny-five: do we already have a recent session-state? If not, write a floor.
 # Python inside the container always emits valid JSON on stdout (try/except-wrapped).
-output="$(docker exec -i -e NB_CWD -e NB_SESSION_CWD -e NB_SID -e NB_BRANCH -e NB_RECENT johnny-five python <<'PYEOF' 2>/dev/null
+# With a runtime library that predates the server path, call the tool in this
+# process as before.
+: "${J5_SERVER_TOOL_PY:=async def j5_tool(name, arguments, in_process, repeatable=True): return await in_process(**arguments)}"
+
+IFS= read -r -d '' HOOK_PY <<'PYEOF'
 import asyncio, json, os, sys
 from datetime import datetime, timedelta, timezone
 
 def emit(payload):
     sys.stdout.write(json.dumps(payload))
     sys.stdout.flush()
+
+def floor_is_stored(stamp):
+    """Whether the floor this run made is in the database.
+
+    Read straight from the database: exact, with no model to load and nothing
+    counted as read. `stamp` is this run's written_at_utc, which no other
+    memory carries, so a floor left by another session is not taken for this
+    one. Every row is looked at, live or archived, because a checkpoint that
+    another session stores a moment later archives this one.
+    """
+    from claude_memory.config import get_settings
+    from claude_memory.db.connection import get_connection
+    settings = get_settings()
+    conn = get_connection(settings.resolve_db_path(), settings.embedding_dim)
+    try:
+        found = conn.execute("SELECT 1 FROM memories WHERE instr(content, ?) > 0 LIMIT 1", (stamp,)).fetchone()
+    finally:
+        conn.close()
+    return found is not None
 
 async def main():
     cwd = os.environ.get('NB_CWD', '') or ''
@@ -63,10 +86,10 @@ async def main():
     # Check for a session-state memory stored in the last 120 seconds
     recent_save_found = False
     try:
-        recall = await tools.tool_memory_recall(
-            project_dir=cwd,
-            initial_context='session-state precompact',
-            top_k=10,
+        recall = await j5_tool(
+            "memory_recall",
+            {"project_dir": cwd, "initial_context": 'session-state precompact', "top_k": 10},
+            tools.tool_memory_recall,
         )
         now = datetime.now(timezone.utc)
         for r in recall.get('results', []) or []:
@@ -92,6 +115,7 @@ async def main():
 
     # Write mechanical floor
     recent_files = [line for line in recent.split('|') if line.strip()]
+    stamp = datetime.now(timezone.utc).isoformat()
     # "cwd" records the checkout the session worked in, so a reader can tell
     # which worktree this floor came from. The memory itself is stored under
     # the project scope (NB_CWD), which every checkout of the repo shares.
@@ -107,18 +131,38 @@ async def main():
         "next_action": "Read CLAUDE.md, inspect git log/status, ask user for task context if unclear",
         "recent_git_status": recent_files,
         "written_by": "precompact-enforce.sh",
-        "written_at_utc": datetime.now(timezone.utc).isoformat(),
+        "written_at_utc": stamp,
+    }
+    store = {
+        "content": json.dumps(floor, indent=2),
+        "type": 'project',
+        "tags": ['session-state', 'precompact', 'mechanical-floor'],
+        "importance": 7.0,
+        "project_dir": cwd,
+        "source_session": sid,
+        "metadata": {"floor": True, "branch": branch},
     }
     try:
-        await tools.tool_memory_store(
-            content=json.dumps(floor, indent=2),
-            type='project',
-            tags=['session-state', 'precompact', 'mechanical-floor'],
-            importance=7.0,
-            project_dir=cwd,
-            source_session=sid,
-            metadata={"floor": True, "branch": branch},
-        )
+        try:
+            await j5_tool("memory_store", store, tools.tool_memory_store, repeatable=False)
+        except Exception:
+            # The server was sent the floor and did not confirm it. It may have
+            # stored it all the same, so look before writing again.
+            #
+            # A session must always have a floor to resume from, so the floor
+            # is written here whenever the look does not find it. That leaves
+            # two ways to end with two floors, both of them cases where this
+            # process cannot know better: the server's own write lands after
+            # the look, or the look itself cannot be made because the database
+            # cannot be read. The engine then keeps the newer floor live and
+            # archives the other, which is what it does with every repeated
+            # snapshot.
+            try:
+                already = floor_is_stored(stamp)
+            except Exception:
+                already = False
+            if not already:
+                await tools.tool_memory_store(**store)
         emit({
             "continue": True,
             "hookSpecificOutput": {
@@ -137,7 +181,9 @@ async def main():
 
 asyncio.run(main())
 PYEOF
-)"
+
+output="$(docker exec -i -e NB_CWD -e NB_SESSION_CWD -e NB_SID -e NB_BRANCH -e NB_RECENT -e J5_SERVER_URL johnny-five python - <<< "$J5_SERVER_TOOL_PY
+$HOOK_PY" 2>/dev/null)"
 
 exit_code=$?
 

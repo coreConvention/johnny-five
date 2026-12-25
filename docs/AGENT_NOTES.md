@@ -55,7 +55,7 @@ After 3 identical tool failures in a session, the `tool-failure-tracker.js` Post
 | `session-start-recall.sh` | `SessionStart` | Inject Resume Context | `~/.claude/hooks/` |
 | `precompact-enforce.sh` | `PreCompact` (command) | Guarantee session-state was stored | `~/.claude/hooks/` |
 | (prompt-type also on PreCompact) | `PreCompact` (prompt) | Tell you to call `memory_store` | inline in `settings.json` |
-| `user-prompt-correction.sh` | `UserPromptSubmit` | Search J5 on correction signals | `~/.claude/hooks/` |
+| `user-prompt-correction.sh` | `UserPromptSubmit` | Search J5 on correction signals, and once with a session's first message | `~/.claude/hooks/` |
 | `tool-failure-tracker.js` | `PostToolUse` | Advise after 3 same-signature failures | `~/.claude/hooks/` |
 
 If a hook isn't firing: `cat ~/.claude/settings.json | jq '.hooks'` to verify it's registered. The `~/.claude/hooks/` files must be `chmod +x`.

@@ -33,6 +33,18 @@ sys.modules["sqlite_vec"] = _mock_sqlite_vec
 from claude_memory.db.queries import MemoryRecord, insert_memory
 
 
+@pytest.fixture(autouse=True)
+def _no_test_reaches_a_real_memory_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hook code asks the memory server on the loopback address before anything else.
+
+    On a machine that runs the real server, a test that ran hook code without
+    this would search the live database and count every row it got as read.
+    A value that is not a loopback URL switches the server path off; a test of
+    that path points the variable at its own stand-in instead.
+    """
+    monkeypatch.setenv("J5_SERVER_URL", "disabled-in-tests")
+
+
 # ---------------------------------------------------------------------------
 # Mock encoder — deterministic vectors based on text hash
 # ---------------------------------------------------------------------------
