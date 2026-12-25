@@ -1293,10 +1293,20 @@ export -f docker
 '''
 
 
-def _run_correction_lookup(tmp_path: Path, server_url: str, *, library: bytes | None = None) -> tuple[str, list[dict[str, Any]]]:
-    """Run the correction hook end to end; return what it printed and the in-process tool calls."""
+def _run_correction_lookup(
+    tmp_path: Path, server_url: str, *, first_message: bool = False, library: bytes | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Run the prompt hook end to end; return what it printed and the in-process tool calls.
+
+    The message reads like a correction. As a session's first message it gets
+    the first-message lookup; as a later one, the correction lookup.
+    """
     hooks = tmp_path / "home" / "hooks"
     shutil.copytree(HOOKS_DIR, hooks)
+    if not first_message:
+        # The session already had its first message.
+        (hooks / "state").mkdir(exist_ok=True)
+        (hooks / "state" / "first-message-s-68").write_text("", encoding="utf-8")
     if library is not None:
         (hooks / "lib" / "j5-runtime.sh").write_bytes(library)
     engine = tmp_path / "engine"
@@ -1329,32 +1339,41 @@ def _run_correction_lookup(tmp_path: Path, server_url: str, *, library: bytes | 
     return json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"], calls
 
 
-def test_a_hook_lookup_reaches_the_running_server_end_to_end(tmp_path: Path) -> None:
+_FIRST_MESSAGE_HEADING = "# Memories matching this session's first message"
+_BOTH_LOOKUPS = pytest.mark.parametrize("first_message", [False, True], ids=["correction", "first-message"])
+
+
+@_BOTH_LOOKUPS
+def test_a_hook_lookup_reaches_the_running_server_end_to_end(first_message: bool, tmp_path: Path) -> None:
     from tests.hook_python import StubMemoryServer
 
     with StubMemoryServer() as server:
         server.results["memory_search"] = {"results": [
             {"id": "s1", "type": "lesson", "tags": [], "content": "FROM THE RUNNING SERVER", "score": 0.9, "lexical_score": 0.5},
         ]}
-        context, in_process_calls = _run_correction_lookup(tmp_path, server.url)
+        context, in_process_calls = _run_correction_lookup(tmp_path, server.url, first_message=first_message)
 
     assert "FROM THE RUNNING SERVER" in context
+    assert context.startswith(_FIRST_MESSAGE_HEADING) == first_message
     assert [call["name"] for call in server.calls] == ["memory_search"]
     assert in_process_calls == []
 
 
-def test_a_hook_falls_back_to_the_in_process_tool_end_to_end(tmp_path: Path) -> None:
+@_BOTH_LOOKUPS
+def test_a_hook_falls_back_to_the_in_process_tool_end_to_end(first_message: bool, tmp_path: Path) -> None:
     from tests.hook_python import StubMemoryServer
 
     with StubMemoryServer() as server:
         server.mode = "http-500"
-        context, in_process_calls = _run_correction_lookup(tmp_path, server.url)
+        context, in_process_calls = _run_correction_lookup(tmp_path, server.url, first_message=first_message)
 
     assert "FROM THE IN-PROCESS TOOL" in context
+    assert context.startswith(_FIRST_MESSAGE_HEADING) == first_message
     assert len(in_process_calls) == 1
 
 
-def test_a_hook_with_an_older_runtime_library_still_looks_up(tmp_path: Path) -> None:
+@_BOTH_LOOKUPS
+def test_a_hook_with_an_older_runtime_library_still_looks_up(first_message: bool, tmp_path: Path) -> None:
     """Installed copies fall behind; a new hook beside an old library must not break."""
     from tests.hook_python import StubMemoryServer
 
@@ -1364,8 +1383,11 @@ def test_a_hook_with_an_older_runtime_library_still_looks_up(tmp_path: Path) -> 
     assert "J5_SERVER_TOOL_PY <<" not in older
 
     with StubMemoryServer() as server:
-        context, in_process_calls = _run_correction_lookup(tmp_path, server.url, library=older.encode("utf-8"))
+        context, in_process_calls = _run_correction_lookup(
+            tmp_path, server.url, first_message=first_message, library=older.encode("utf-8"),
+        )
 
     assert "FROM THE IN-PROCESS TOOL" in context
+    assert context.startswith(_FIRST_MESSAGE_HEADING) == first_message
     assert len(in_process_calls) == 1
     assert server.calls == []
