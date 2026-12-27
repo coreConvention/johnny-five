@@ -2,7 +2,8 @@
 
 The hooks list memories at every session start and compaction. Each row they got
 back was counted as an access, so it ranked higher the next time and was listed
-again, and it never became old enough to decay. ``record_access=False`` lets a
+again, and it never became old enough to decay. The lookup before a tool call did
+the same to whatever its fixed query finds. ``record_access=False`` lets a
 caller say that its read is not a use. The default still counts, so a search a
 model makes is unchanged.
 
@@ -133,20 +134,22 @@ ROW: dict[str, Any] = {
     "created_at": STORED, "updated_at": STORED,
 }
 STORED_FLOOR: dict[str, Any] = {"action": "inserted", "memory_id": "new"}
-LISTING_HOOKS: list[str] = ["session-start-recall.sh", "precompact-enforce.sh"]
+# The hooks that read memories nobody asked for, and the tool each one reads with.
+LISTING_HOOKS: list[str] = ["session-start-recall.sh", "precompact-enforce.sh", "memory-context-inject.js"]
+LOOKUP_TOOLS: tuple[str, str] = ("memory_recall", "memory_search")
 
 
 class Recorder:
-    """The recall and store tools, as a server that does or does not know the parameter has them."""
+    """The tools the hooks call, as a server that does or does not know the parameter has them."""
 
     def __init__(self, mp: pytest.MonkeyPatch, *, knows_parameter: bool) -> None:
-        self.recalls: list[dict[str, Any]] = []
+        self.reads: list[dict[str, Any]] = []
 
         async def current(
             project_dir: str | None = None, initial_context: str = "", top_k: int | None = None,
             token_budget: int | None = None, record_access: bool = True,
         ) -> dict[str, Any]:
-            self.recalls.append({"record_access": record_access})
+            self.reads.append({"record_access": record_access})
             return {"results": [ROW]}
 
         # The signature before issue #61: another keyword is a TypeError.
@@ -154,13 +157,26 @@ class Recorder:
             project_dir: str | None = None, initial_context: str = "", top_k: int | None = None,
             token_budget: int | None = None,
         ) -> dict[str, Any]:
-            self.recalls.append({})
+            self.reads.append({})
             return {"results": [ROW]}
+
+        async def current_search(
+            query: str, project_dir: str | None = None, top_k: int | None = None,
+            token_budget: int | None = None, record_access: bool = True,
+        ) -> dict[str, Any]:
+            return await current(record_access=record_access)
+
+        async def older_search(
+            query: str, project_dir: str | None = None, top_k: int | None = None,
+            token_budget: int | None = None,
+        ) -> dict[str, Any]:
+            return await older()
 
         async def store(**_: Any) -> dict[str, Any]:
             return STORED_FLOOR
 
         mp.setattr(tools, "tool_memory_recall", current if knows_parameter else older)
+        mp.setattr(tools, "tool_memory_search", current_search if knows_parameter else older_search)
         mp.setattr(tools, "tool_memory_store", store)
 
 
@@ -180,21 +196,31 @@ def run_hook(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: Any) -> Ca
     monkeypatch.setattr(connection_module, "get_connection", connect)
     monkeypatch.setattr(config, "get_settings", lambda: MemorySettings(db_path=path))
 
-    def run(hook: str, server_url: str | None = None) -> str:
+    def run(hook: str, server_url: str | None = None, marker: str | None = None) -> str:
         monkeypatch.setenv("NB_CWD", PROJECT)
+        monkeypatch.setenv("NB_QUERY", "deploy checklist")
+        marker = marker or ("SEARCH_PY" if hook.endswith(".js") else "PYEOF")
         if server_url is not None:
             monkeypatch.setenv("J5_SERVER_URL", server_url)
         capsys.readouterr()
-        exec(compile(hook_python(hook), "hook-python", "exec"), {"__name__": "__main__"})
+        exec(compile(hook_python(hook, marker), "hook-python", "exec"), {"__name__": "__main__"})
         return capsys.readouterr().out
 
     return run
 
 
 def _succeeded(hook: str, out: str) -> bool:
-    """Whether the hook got its recall: each one says so in its own way."""
+    """Whether the hook got its rows: each one says so in its own way."""
     context: str = json.loads(out)["hookSpecificOutput"]["additionalContext"]
-    return "FOUNDROW" in context if hook.startswith("session-start") else "wrote a mechanical" in context
+    return ("wrote a mechanical" if hook.startswith("precompact") else "FOUNDROW") in context
+
+
+def _served() -> dict[str, Any]:
+    return {**{tool: {"results": [ROW]} for tool in LOOKUP_TOOLS}, "memory_store": STORED_FLOOR}
+
+
+def _reads(server: StubMemoryServer) -> list[dict[str, Any]]:
+    return [call["arguments"] for call in server.calls if call["name"] in LOOKUP_TOOLS]
 
 
 @pytest.mark.parametrize("hook", LISTING_HOOKS)
@@ -203,11 +229,10 @@ def test_a_listing_hook_tells_the_running_server_its_read_is_not_a_use(
 ) -> None:
     recorder = Recorder(monkeypatch, knows_parameter=True)
     with StubMemoryServer() as server:
-        server.results = {"memory_recall": {"results": [ROW]}, "memory_store": STORED_FLOOR}
+        server.results = _served()
         out = run_hook(hook, server.url)
-    recalls = [call["arguments"] for call in server.calls if call["name"] == "memory_recall"]
-    assert [arguments["record_access"] for arguments in recalls] == [False]
-    assert recorder.recalls == []
+    assert [arguments.get("record_access") for arguments in _reads(server)] == [False]
+    assert recorder.reads == []
     assert _succeeded(hook, out)
 
 
@@ -217,7 +242,7 @@ def test_a_listing_hook_says_the_same_when_it_calls_the_tool_itself(
 ) -> None:
     recorder = Recorder(monkeypatch, knows_parameter=True)
     out = run_hook(hook)
-    assert recorder.recalls == [{"record_access": False}]
+    assert recorder.reads == [{"record_access": False}]
     assert _succeeded(hook, out)
 
 
@@ -228,12 +253,12 @@ def test_a_listing_hook_works_with_a_server_that_predates_the_parameter(
     """The container is rebuilt separately from the hooks, so the hook can be the newer one."""
     Recorder(monkeypatch, knows_parameter=False)
     with StubMemoryServer() as server:
-        server.results = {"memory_recall": {"results": [ROW]}, "memory_store": STORED_FLOOR}
+        server.results = _served()
         out = run_hook(hook, server.url)
-    recalls = [call["arguments"] for call in server.calls if call["name"] == "memory_recall"]
+    reads = _reads(server)
     # Not sent, so the server answers at the first try: no failed call, no
     # second lookup in this process with a model to load.
-    assert len(recalls) == 1 and "record_access" not in recalls[0]
+    assert len(reads) == 1 and "record_access" not in reads[0]
     assert _succeeded(hook, out)
 
 
@@ -243,7 +268,7 @@ def test_a_listing_hook_calls_an_older_tool_itself_without_the_parameter(
 ) -> None:
     recorder = Recorder(monkeypatch, knows_parameter=False)
     out = run_hook(hook)
-    assert recorder.recalls == [{}]
+    assert recorder.reads == [{}]
     assert _succeeded(hook, out)
 
 
@@ -254,13 +279,13 @@ def test_the_server_accepts_what_a_listing_hook_sends(
     """The MCP library refuses a call that its tool's schema does not allow.
 
     The hook then calls the tool itself, so it still prints its rows, but it
-    first has to load the model, at every session start. The stub server takes
+    first has to load the model, every time. The stub server takes
     anything, so only this check sees it.
     """
     Recorder(monkeypatch, knows_parameter=True)
     schemas = {tool.name: tool.inputSchema for tool in asyncio.run(list_tools())}
     with StubMemoryServer() as server:
-        server.results = {"memory_recall": {"results": [ROW]}, "memory_store": STORED_FLOOR}
+        server.results = _served()
         run_hook(hook, server.url)
     assert server.calls
     for call in server.calls:
@@ -277,3 +302,17 @@ def test_session_start_asks_an_older_server_for_fewer_rows(
         server.results = {"memory_recall": {"results": [ROW]}}
         run_hook("session-start-recall.sh", server.url)
     assert [call["arguments"]["top_k"] for call in server.calls] == [rows]
+
+
+@pytest.mark.parametrize("marker", ["FIRST_MESSAGE_PY", "CORRECTION_PY"])
+def test_a_lookup_for_the_users_own_words_still_counts(
+    marker: str, run_hook: Callable[..., str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What the user wrote chose these rows, so finding them is a use."""
+    Recorder(monkeypatch, knows_parameter=True)
+    with StubMemoryServer() as server:
+        server.results = _served()
+        out = run_hook("user-prompt-correction.js", server.url, marker)
+    reads = _reads(server)
+    assert len(reads) == 1 and reads[0].get("record_access", True) is True
+    assert "FOUNDROW" in out
