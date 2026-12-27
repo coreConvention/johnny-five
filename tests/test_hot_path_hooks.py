@@ -148,6 +148,14 @@ def test_the_entry_point_works_from_the_path_the_codex_manifest_uses(hooks: Hook
     assert result.stdout.decode() == ANSWER, result.stderr
 
 
+@pytest.mark.parametrize("setting", [{"MSYS_NO_PATHCONV": "1"}, {"MSYS2_ARG_CONV_EXCL": "*"}])
+def test_the_entry_point_works_when_git_bash_does_not_convert_paths(setting: dict[str, str], hooks: Hooks) -> None:
+    """Node cannot open /c/..., and with these settings Git Bash would hand it exactly that."""
+    hooks.env.update(setting)
+
+    assert hooks.use_tool("Bash", {"command": "docker compose up"}) == "container reached"
+
+
 @pytest.mark.parametrize("hook", [PROMPT_HOOK, TOOL_HOOK])
 @pytest.mark.parametrize("payload", [b"", b"not json", b"null", b"[]", b'"text"', b"{}"])
 def test_a_payload_a_hook_cannot_use_is_ignored(hook: str, payload: bytes, hooks: Hooks) -> None:
@@ -385,7 +393,10 @@ def test_nothing_in_the_project_is_run(hooks: Hooks) -> None:
 
     Windows looks for a program in the current folder before PATH, so there a
     `docker.exe` or `git.exe` in the project is as good as a planted module.
+    One variable turns that lookup off. Claude Code sets it for what it starts,
+    and a client that does not must be as safe.
     """
+    hooks.env = {name: value for name, value in hooks.env.items() if name.lower() != "nodefaultcurrentdirectoryinexepath"}
     ran = hooks.project.parent / "ran"
     planted_js = f"require('node:fs').writeFileSync({json.dumps(str(ran))}, __filename);\n"
     for name in ("fs", "path", "child_process", "j5-runtime", "planted"):
