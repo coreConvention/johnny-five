@@ -863,7 +863,7 @@ def bulk_update_importance(
     conn: sqlite3.Connection,
     decay_rate: float,
 ) -> int:
-    """Apply importance decay to all non-archived memories not accessed today.
+    """Apply importance decay to all non-archived memories unread for 24 hours.
 
     Each qualifying memory's importance is multiplied by *decay_rate* (e.g.
     0.995), clamped to a minimum of 0.1.
@@ -875,17 +875,18 @@ def bulk_update_importance(
 
     Returns the number of rows affected.
     """
-    today: str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    # Elapsed time, not calendar dates: comparing dates made a memory read at
+    # 23:50 UTC eligible ten minutes later (issue #34).
     cursor: sqlite3.Cursor = conn.execute(
         """\
         UPDATE memories
         SET importance = MAX(0.1, importance * ?),
             updated_at = ?
         WHERE tier != 'archived'
-          AND date(last_accessed) < ?
+          AND julianday('now') - julianday(last_accessed) >= 1
           AND (tags IS NULL OR tags NOT LIKE '%"forever-keep"%')
         """,
-        (decay_rate, _now_iso(), today),
+        (decay_rate, _now_iso()),
     )
     return cursor.rowcount
 
