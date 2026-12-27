@@ -31,11 +31,12 @@ docker() {
     case "$*" in
         "exec "*" python - /data"|*"tar czf -"*)
             [ "$1" = run ] || cat > "$SENT"
+            ls backups > "$DURING"
             [ "$BROKEN" = backup ] && { printf part; return 1; }
             cat "$SOURCE" ;;
         *"tar tzf -"*) cat > /dev/null; [ "$BROKEN" != snapshot ] ;;
         *"tar xzf -"*) cat > "$EXTRACTED" ;;
-        "ps "*) printf "$RUNNING" ;;
+        "ps "*) [ "$BROKEN" != ps ] && printf "$RUNNING" ;;
     esac
 }
 export -f docker
@@ -53,12 +54,13 @@ class Run:
         calls = tmp_path / "calls"
         self.extracted = tmp_path / "extracted"
         self.sent = tmp_path / "sent"
+        self.during = tmp_path / "during"
         self.result = subprocess.run(
             [_bash_executable(), "-c", _DOCKER, (_SCRIPTS / script).as_posix(), *args],
             cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=60, check=False,
             env={
                 **os.environ, "BROKEN": broken, "RUNNING": running, "SOURCE": source.as_posix(),
-                "CALLS": calls.as_posix(), "SENT": self.sent.as_posix(), "EXTRACTED": self.extracted.as_posix(),
+                "CALLS": calls.as_posix(), "SENT": self.sent.as_posix(), "DURING": self.during.as_posix(), "EXTRACTED": self.extracted.as_posix(),
                 "JOHNNY_FIVE_VOLUME": "j5-volume", "JOHNNY_FIVE_CONTAINER": "j5-server",
             },
         )
@@ -117,6 +119,22 @@ def test_only_the_user_can_read_a_backup(tmp_path: Path, running: str) -> None:
 def test_a_failed_backup_leaves_no_file_behind(tmp_path: Path, running: str) -> None:
     run = Run(tmp_path, "backup-volume.sh", "backups", broken="backup", running=running)
     assert run.result.returncode != 0
+    assert list((tmp_path / "backups").iterdir()) == []
+
+
+@_SERVER_RUNS
+def test_an_unfinished_backup_does_not_look_like_a_snapshot(tmp_path: Path, running: str) -> None:
+    """A backup that is killed cannot clean up, so its file has another name until it is complete."""
+    run = Run(tmp_path, "backup-volume.sh", "backups", running=running)
+    assert "j5-volume-" not in run.during.read_text(encoding="utf-8")
+    assert [p.name for p in (tmp_path / "backups").iterdir()] == [p.name for p in _snapshots(tmp_path / "backups")]
+
+
+def test_backup_stops_when_it_cannot_tell_whether_the_server_runs(tmp_path: Path) -> None:
+    """Taking that for a stopped server would run tar beside one that writes."""
+    run = Run(tmp_path, "backup-volume.sh", "backups", broken="ps")
+    assert run.result.returncode != 0
+    assert run.work == []
     assert _snapshots(tmp_path / "backups") == []
 
 
@@ -183,7 +201,8 @@ def test_a_snapshot_is_intact_while_the_server_writes(data: Path, tmp_path: Path
     for folder in folders:
         with closing(sqlite3.connect(folder / "memory.db")) as conn:
             assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-            assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] >= 3000
+            rows: int = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+    assert rows > 3000  # the writer did write
 
 
 def test_a_snapshot_has_the_latest_change_and_every_other_file(data: Path, tmp_path: Path) -> None:
@@ -233,6 +252,12 @@ def test_restore_changes_nothing_when_the_snapshot_cannot_be_read(tmp_path: Path
     run = Run(tmp_path, "restore-volume.sh", "-y", saved, broken="snapshot", running=r"j5-server\n")
     assert run.result.returncode != 0
     assert not any("rm -rf" in call or "|stop " in call for call in run.calls)
+
+
+def test_restore_wipes_nothing_when_it_cannot_tell_whether_the_server_runs(tmp_path: Path, saved: str) -> None:
+    run = Run(tmp_path, "restore-volume.sh", "-y", saved, broken="ps")
+    assert run.result.returncode != 0
+    assert not any("rm -rf" in call for call in run.calls)
 
 
 # ---------------------------------------------------------------------------

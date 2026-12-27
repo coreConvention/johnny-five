@@ -651,7 +651,7 @@ The SQLite database lives in a Docker named volume (`johnny-five-data`).
 ./setup/scripts/restore-volume.sh j5-backups/j5-volume-20260428-103045.tar.gz
 ```
 
-It asks before it replaces what is in the volume, and it stops and starts the container itself.
+It asks before it replaces what is in the volume. If the container is running, the script stops it and starts it again.
 
 ### Migrate to a new machine
 

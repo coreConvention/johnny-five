@@ -2,7 +2,7 @@
 
 Operations runbook for backing up and restoring johnny-five memories. Three modes, ordered by recommended use:
 
-1. **Volume snapshot** — fastest, captures everything (DB + WAL state).
+1. **Volume snapshot** — fastest, captures everything (the DB and the files beside it).
 2. **Export / import** — portable across schema versions, machine-readable.
 3. **Scheduled** — automate either of the above with cron / Task Scheduler / launchd.
 
@@ -36,9 +36,10 @@ SQLite's own backup makes the copy of the database, so it is safe to run while C
 Snapshots from before this rule (issue #88) can be damaged. To test one:
 
 ```bash
-mkdir /tmp/j5-test && tar xzf j5-backups/j5-volume-20260428-103045.tar.gz -C /tmp/j5-test
-python -c "import sqlite3; print(sqlite3.connect('/tmp/j5-test/memory.db').execute('PRAGMA integrity_check').fetchone()[0])"   # ok
-rm -r /tmp/j5-test
+folder="$(mktemp -d)"
+tar xzf j5-backups/j5-volume-20260428-103045.tar.gz -C "$folder"
+(cd "$folder" && python -c "import sqlite3; print(sqlite3.connect('memory.db').execute('PRAGMA integrity_check').fetchone()[0])")   # ok
+rm -r "$folder"
 ```
 
 A snapshot holds the text of every memory, so only the account that runs the script can read it. On Linux, snapshots from before this rule belong to root and every account can read them; take those over with `sudo chown "$USER" j5-backups/*.tar.gz && chmod 600 j5-backups/*.tar.gz`.
@@ -57,7 +58,7 @@ What it does:
 2. Stops the johnny-five container if running.
 3. Wipes the existing volume contents.
 4. Extracts the tarball into the volume.
-5. Starts the container.
+5. Starts the container again if it was running.
 
 The script asks for confirmation before wiping — pass `-y` to skip the prompt for unattended use.
 

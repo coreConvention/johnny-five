@@ -46,16 +46,6 @@ if [ ! -f "$SNAPSHOT" ]; then
     exit 1
 fi
 
-if ! docker run --rm -i alpine tar tzf - < "$SNAPSHOT" >/dev/null; then
-    echo "ERROR: cannot read the snapshot, so nothing was changed: $SNAPSHOT" >&2
-    exit 1
-fi
-
-if ! docker volume inspect "$VOLUME_NAME" >/dev/null 2>&1; then
-    echo "Volume '$VOLUME_NAME' does not exist; creating it."
-    docker volume create "$VOLUME_NAME"
-fi
-
 echo "About to restore from: $SNAPSHOT"
 echo "Target volume: $VOLUME_NAME"
 echo "This will WIPE the current contents of '$VOLUME_NAME'."
@@ -70,8 +60,20 @@ if [ $YES -eq 0 ]; then
     fi
 fi
 
+# After the question, which can wait for a long time.
+if ! docker run --rm -i alpine tar tzf - < "$SNAPSHOT" >/dev/null; then
+    echo "ERROR: cannot read the snapshot, so nothing was changed: $SNAPSHOT" >&2
+    exit 1
+fi
+
+if ! docker volume inspect "$VOLUME_NAME" >/dev/null 2>&1; then
+    echo "Volume '$VOLUME_NAME' does not exist; creating it."
+    docker volume create "$VOLUME_NAME"
+fi
+
 # Stop the container if running
-if docker ps --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
+RUNNING="$(docker ps --format '{{.Names}}')"
+if printf '%s\n' "$RUNNING" | grep -qxF "$CONTAINER_NAME"; then
     echo "Stopping container '$CONTAINER_NAME'..."
     docker stop "$CONTAINER_NAME" >/dev/null
     RESTART_AFTER=1

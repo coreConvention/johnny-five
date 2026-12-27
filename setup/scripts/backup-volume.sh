@@ -41,19 +41,22 @@ TARGET_DIR_ABS="$(cd "$TARGET_DIR" && pwd)"
 SNAPSHOT="$TARGET_DIR_ABS/$FILENAME"
 echo "Snapshotting volume '$VOLUME_NAME' → $SNAPSHOT"
 
-# Part of a snapshot must not look like one to restore from.
-trap 'rm -f "$SNAPSHOT"' EXIT
+RUNNING="$(docker ps --filter "volume=$VOLUME_NAME" --format '{{.Names}}')"
+
 # This shell makes the file. A container would make it root's and readable by all.
-if docker ps --filter "volume=$VOLUME_NAME" --format '{{.Names}}' | grep -x "$CONTAINER_NAME" >/dev/null; then
-    docker exec -i "$CONTAINER_NAME" python - /data < "$(dirname "$0")/volume-snapshot.py" > "$SNAPSHOT"
+# It gets its name when it is complete: part of a snapshot must not look like one.
+PARTIAL="$(mktemp "$TARGET_DIR_ABS/.j5-partial-XXXXXX")"
+trap 'rm -f "$PARTIAL"' EXIT
+if printf '%s\n' "$RUNNING" | grep -qxF "$CONTAINER_NAME"; then
+    docker exec -i "$CONTAINER_NAME" python - /data < "$(dirname "$0")/volume-snapshot.py" > "$PARTIAL"
 else
     # Nothing writes to the database now, so tar cannot read half of a change.
     docker run --rm \
         -v "$VOLUME_NAME":/data:ro \
         alpine \
-        tar czf - -C /data . > "$SNAPSHOT"
+        tar czf - -C /data . > "$PARTIAL"
 fi
-trap - EXIT
+mv "$PARTIAL" "$SNAPSHOT"
 
 SIZE_HUMAN="$(du -h "$SNAPSHOT" | cut -f1)"
 echo "Backup written: $SNAPSHOT ($SIZE_HUMAN)"
