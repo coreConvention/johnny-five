@@ -20,14 +20,15 @@ from typing import Any
 J5_HOOK_FILES = (
     "session-start-recall.sh",
     "memory-context-inject.sh",
-    "memory-context-inject.js",
     "user-prompt-correction.sh",
-    "user-prompt-correction.js",
     "precompact-enforce.sh",
     "tool-failure-tracker.js",
     "memory-discipline-track.js",
     "memory-discipline-enforce.js",
 )
+# Started by the .sh file of the same name, never by a registered command. Kept
+# apart because the names above also tell our registered hooks from other people's.
+J5_HOOK_SCRIPTS = ("memory-context-inject.js", "user-prompt-correction.js")
 J5_RUNTIME_FILES = ("j5-runtime.sh", "j5-runtime.js", "j5-server-tool.py")
 BEGIN_MARKER = "<!-- BEGIN johnny-five-codex -->"
 END_MARKER = "<!-- END johnny-five-codex -->"
@@ -190,7 +191,7 @@ class CodexInstaller:
         desired_agents = self._render_agents(current_agents)
         changes: list[str] = []
 
-        for name in J5_HOOK_FILES:
+        for name in J5_HOOK_FILES + J5_HOOK_SCRIPTS:
             self._write_if_changed(
                 self.hooks_dir / name,
                 (self.source_hooks / name).read_bytes(),
@@ -220,7 +221,7 @@ class CodexInstaller:
 
     def verify(self) -> list[str]:
         errors: list[str] = []
-        for name in J5_HOOK_FILES:
+        for name in J5_HOOK_FILES + J5_HOOK_SCRIPTS:
             source = self.source_hooks / name
             target = self.hooks_dir / name
             if not target.exists() or target.read_bytes() != source.read_bytes():
@@ -264,7 +265,7 @@ class CodexInstaller:
             dry_run=dry_run,
         )
         for path in [
-            *(self.hooks_dir / name for name in J5_HOOK_FILES),
+            *(self.hooks_dir / name for name in J5_HOOK_FILES + J5_HOOK_SCRIPTS),
             *(self.hooks_dir / "lib" / name for name in J5_RUNTIME_FILES),
         ]:
             if not path.exists():

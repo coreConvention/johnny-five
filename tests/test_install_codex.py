@@ -92,7 +92,12 @@ def test_clean_install_and_verify(tmp_path: Path) -> None:
     assert installer.verify() == []
 
 
-def test_install_preserves_unrelated_hooks_and_is_idempotent(tmp_path: Path) -> None:
+@pytest.mark.parametrize("command", [
+    "node C:/tools/worktree-rename-hint.js",
+    # Named like a script the installer copies but never registers.
+    "node C:/tools/audit-user-prompt-correction.js",
+])
+def test_install_preserves_unrelated_hooks_and_is_idempotent(command: str, tmp_path: Path) -> None:
     codex_home = tmp_path / ".codex"
     codex_home.mkdir()
     unrelated = {
@@ -100,7 +105,7 @@ def test_install_preserves_unrelated_hooks_and_is_idempotent(tmp_path: Path) -> 
         "hooks": [
             {
                 "type": "command",
-                "command": "node C:/tools/worktree-rename-hint.js",
+                "command": command,
                 "timeout": 7,
                 "_custom": {"preserve": "exactly"},
             }
@@ -201,6 +206,7 @@ def test_uninstall_removes_only_j5_owned_content(tmp_path: Path) -> None:
     assert unrelated in result["hooks"]["PreToolUse"]
     assert not any(any(name in command for name in HOOK_NAMES) for command in _handler_commands(result))
     assert all(not (codex_home / "hooks" / name).exists() for name in HOOK_NAMES)
+    assert list((codex_home / "hooks").glob("*.js")) == []
     agents_text = agents.read_text(encoding="utf-8")
     assert "User text before" in agents_text
     assert "User text after" in agents_text
