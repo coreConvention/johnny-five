@@ -47,7 +47,7 @@ RUNNING="$(docker ps --filter "volume=$VOLUME_NAME" --format '{{.Names}}')"
 # It gets its name when it is complete: part of a snapshot must not look like one.
 PARTIAL="$(mktemp "$TARGET_DIR_ABS/.j5-partial-XXXXXX")"
 trap 'rm -f "$PARTIAL"' EXIT
-if printf '%s\n' "$RUNNING" | grep -qxF "$CONTAINER_NAME"; then
+if [[ $'\n'"$RUNNING"$'\n' == *$'\n'"$CONTAINER_NAME"$'\n'* ]]; then
     docker exec -i "$CONTAINER_NAME" python - /data < "$(dirname "$0")/volume-snapshot.py" > "$PARTIAL"
 else
     # Nothing writes to the database now, so tar cannot read half of a change.

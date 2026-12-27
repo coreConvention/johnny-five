@@ -37,13 +37,14 @@ docker() {
             ls -lA backups > "$DURING"
             [ "$BROKEN" = backup ] && { printf part; return 1; }
             cat "$SOURCE" ;;
-        *"tar tzf -"*) cat > "$CHECKED"; [ "$BROKEN" != snapshot ] ;;
-        *"tar xzf -"*) cat > "$EXTRACTED" ;;
+        "run --rm -i "*"tar tzf -"*) cat > "$CHECKED"; [ "$BROKEN" != snapshot ] ;;
+        "run --rm -i "*"tar xzf -"*) cat > "$EXTRACTED" ;;
         "ps "*) [ "$BROKEN" != ps ] && printf "$RUNNING" ;;
     esac
 }
 date() { echo 20260428-103045; }
-export -f docker date
+grep() { return 2; }  # a name that cannot be looked up is not a server that is stopped
+export -f docker date grep
 umask 000
 exec bash "$0" "$@" <<< "$ANSWER"
 """
@@ -99,6 +100,7 @@ def test_backup_lets_a_running_server_copy_its_own_database(tmp_path: Path) -> N
     """tar can read half of a change that the server makes meanwhile (issue #88)."""
     run = Run(tmp_path, "backup-volume.sh", "backups", running=r"other\nj5-server\n")
     assert run.work == ["1|exec -i j5-server python - /data"]
+    assert {call.split()[0] for call in run.calls} == {"1|volume", "1|ps", "1|exec"}  # it is not paused or stopped
     assert run.sent.read_bytes() == (_SCRIPTS / "volume-snapshot.py").read_bytes()
     assert any("--filter volume=j5-volume " in call for call in run.calls)  # not the server of another volume
 
@@ -249,7 +251,9 @@ def test_a_snapshot_has_the_latest_change_and_every_other_file(data: Path, tmp_p
         assert conn.execute("SELECT content FROM memories WHERE id = 1").fetchone() == ("latest",)
     # The -wal and -shm files belong to the live database, not to the copy.
     files = {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()} - {"memory.db-wal", "memory.db-shm"}
-    assert files == {"memory.db", "memory.db.before-access-reset-20261227-120000", "_graph_cache/graph.json"}
+    others = {"memory.db.before-access-reset-20261227-120000", "_graph_cache/graph.json"}
+    assert files == {"memory.db"} | others
+    assert all((folder / name).read_bytes() == (data / name).read_bytes() for name in others)
     with tarfile.open(tmp_path / "snapshot.tar.gz") as tar:
         assert not [name for name in tar.getnames() if name.endswith(("-wal", "-shm"))]
 

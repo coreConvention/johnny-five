@@ -73,7 +73,7 @@ fi
 
 # Stop the container if running
 RUNNING="$(docker ps --format '{{.Names}}')"
-if printf '%s\n' "$RUNNING" | grep -qxF "$CONTAINER_NAME"; then
+if [[ $'\n'"$RUNNING"$'\n' == *$'\n'"$CONTAINER_NAME"$'\n'* ]]; then
     echo "Stopping container '$CONTAINER_NAME'..."
     docker stop "$CONTAINER_NAME" >/dev/null
     RESTART_AFTER=1

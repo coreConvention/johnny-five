@@ -14,10 +14,10 @@ Edit your user crontab:
 crontab -e
 ```
 
-Add one of:
+The log goes into the backup folder, so make that first: `mkdir -p -m 700 ~/j5-backups`. Then add one of these. Nothing deletes old snapshots by itself; see [Rotation](#rotation-keep-n-most-recent-delete-older).
 
 ```cron
-# Daily at 03:00 — keeps last 30 days of snapshots
+# Daily at 03:00
 0 3 * * * /path/to/johnny-five/setup/scripts/backup-volume.sh ~/j5-backups/daily >> ~/j5-backups/cron.log 2>&1
 
 # Weekly Sunday 03:00

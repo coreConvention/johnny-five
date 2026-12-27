@@ -34,7 +34,7 @@ tar xzf j5-backups/j5-volume-20260428-103045.tar.gz -C "$folder"
 rm -r "$folder"
 ```
 
-A snapshot holds the text of every memory, so only the account that runs the script can read it. On Linux, snapshots from before this rule belong to root and every account can read them; take those over with `sudo chown "$USER" j5-backups/*.tar.gz && chmod 600 j5-backups/*.tar.gz`.
+A snapshot holds the text of every memory, so on Linux and macOS only the account that runs the script can read it. On Windows it gets the permissions of its folder. On Linux, snapshots from before this rule usually belong to root, and every account can read them; take those over with `sudo chown "$USER" j5-backups/*.tar.gz && chmod 600 j5-backups/*.tar.gz`.
 
 ### Restore from snapshot
 
@@ -146,9 +146,11 @@ Automate Mode 1 (volume snapshot) on a recurring schedule. See `setup/cron/READM
 ### Linux / macOS (cron)
 
 ```cron
-# Weekly Sunday 3am: snapshot, retain last 8 weekly + 12 monthly
-0 3 * * 0 /path/to/johnny-five/setup/scripts/backup-volume.sh ~/j5-backups/weekly && /path/to/johnny-five/setup/scripts/rotate-backups.sh ~/j5-backups
+# Weekly Sunday 3am
+0 3 * * 0 /path/to/johnny-five/setup/scripts/backup-volume.sh ~/j5-backups/weekly
 ```
+
+Nothing deletes old snapshots by itself. The cron guide has a short rotation script that you can copy.
 
 ### Windows (Task Scheduler)
 
