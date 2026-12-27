@@ -82,7 +82,7 @@ Compaction strips prompt-specific instructions. The `precompact-enforce` command
 
 ### Maintenance
 
-- Do not call `memory_aging` unless the user asks for it. It lowers ratings and archives memories, and it cannot be undone.
+- Do not call `memory_aging` unless the user asks for it. It lowers ratings, can archive memories, and cannot be undone.
 - Call `memory_consolidate` if `memory_stats` shows >30% cold-tier — it clusters cold memories and summarizes them.
 - `memory_stats` for occasional health checks.
 

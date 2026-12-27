@@ -367,8 +367,9 @@ async def list_tools() -> list[Tool]:
                 "Not routine maintenance: call it only when the user asks for "
                 "an aging cycle. One call lowers the importance of every "
                 "memory unread for 24 hours, on every call again, and "
-                "re-evaluates every tier (hot/warm/cold/archived). It archives "
-                "some, and an archived memory is no longer found. There is no undo."
+                "re-evaluates every tier (hot/warm/cold/archived). It skips "
+                "memories tagged forever-keep. It can archive old memories with "
+                "a low importance, and search no longer finds those. There is no undo."
             ),
             inputSchema={
                 "type": "object",

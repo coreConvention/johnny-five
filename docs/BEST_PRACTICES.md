@@ -118,7 +118,7 @@ The math behind decay traces back to **MemoryBank** ([Zhong et al., 2023, arXiv:
 
 ### When to call maintenance manually
 
-- `memory_aging`: not as routine maintenance. One run cannot be undone, and run daily it archives almost every memory within nine months. [#78](https://github.com/coreConvention/johnny-five/issues/78) tracks the fix.
+- `memory_aging`: not as routine maintenance. One run cannot be undone, and run daily it archives almost every memory nobody reads within nine months. [#78](https://github.com/coreConvention/johnny-five/issues/78) tracks the fix.
 - `memory_consolidate`: when `memory_stats` shows >30% cold-tier. Clusters cold memories and summarises them, archiving the originals. Reduces noise without losing signal.
 - Both run automatically, weekly by default, if `MEMORY_AUTO_CONSOLIDATE_ENABLED=true`. It is off by default.
 

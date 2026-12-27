@@ -36,11 +36,12 @@ _WAIT_FOR_LOCK_SECONDS: float = 30.0
 
 _AGEING_WARNING: str = """\
 WARNING: do not run the memory_aging tool after the reset (issue #78).
-  With the read counts at 0, one run takes every memory out of `hot` and
-  lowers nearly every rating. Search still finds them, but each further run
-  brings them closer to being archived. --restore does not undo any of that:
-  it puts read counts back, not tiers or ratings. Remove any instruction that
-  tells a model to call memory_aging before you reset."""
+  With the read counts at 0, one run lowers nearly every rating and takes
+  every memory out of `hot`, except those tagged forever-keep. It can archive
+  old ones with a low rating, which search then no longer finds, and each
+  further run brings the rest closer to that. --restore does not undo any of
+  it: it puts read counts back, not tiers or ratings. Remove any instruction
+  that tells a model to call memory_aging before you reset."""
 
 _NEEDS_RESET: str = "access_count IS NOT 0 OR last_accessed IS NOT created_at"
 

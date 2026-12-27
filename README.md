@@ -156,7 +156,7 @@ set this for you.)
 | `memory_consolidate` | Cluster and summarize cold-tier memories |
 | `memory_stats` | Database statistics by type and tier |
 | `memory_why` | Provenance and lineage of one memory (does not count as a retrieval) |
-| `memory_aging` | Run one importance decay and tier re-evaluation cycle. Not routine maintenance: it cannot be undone, and run daily it archives almost everything within nine months ([#78](https://github.com/coreConvention/johnny-five/issues/78)) |
+| `memory_aging` | Run one importance decay and tier re-evaluation cycle. Not routine maintenance: it cannot be undone, and run daily it archives almost everything nobody reads within nine months ([#78](https://github.com/coreConvention/johnny-five/issues/78)) |
 
 `memory_search`, `memory_recall`, `memory_stats` and `memory_why` advertise the MCP
 `readOnlyHint` annotation, so clients that gate writes (e.g. Claude Code plan mode)

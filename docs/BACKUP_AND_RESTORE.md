@@ -265,7 +265,7 @@ MSYS_NO_PATHCONV=1 docker exec johnny-five python -m claude_memory.db.access_res
 
 A restore returns the two values exactly and drops the reads counted since. Memories stored after the reset are left alone. `MSYS_NO_PATHCONV=1` is only for Git Bash, which would rewrite the path.
 
-**Do not run `memory_aging` after a reset** ([#78](https://github.com/coreConvention/johnny-five/issues/78)). With every count at 0, one run takes every memory out of `hot` and lowers nearly every rating. Search still finds them, but each further run brings them closer to being archived. The restore above does not undo any of that: it puts read counts back, not tiers or ratings.
+**Do not run `memory_aging` after a reset** ([#78](https://github.com/coreConvention/johnny-five/issues/78)). With every count at 0, one run lowers nearly every rating and takes every memory out of `hot`, except those tagged `forever-keep`. It can archive old ones with a low rating, which search then no longer finds, and each further run brings the rest closer to that. The restore above does not undo any of it: it puts read counts back, not tiers or ratings.
 
 ---
 
