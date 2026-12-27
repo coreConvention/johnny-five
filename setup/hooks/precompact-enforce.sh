@@ -45,7 +45,7 @@ fi
 : "${J5_SERVER_TOOL_PY:=async def j5_tool(name, arguments, in_process, repeatable=True): return await in_process(**arguments)}"
 
 IFS= read -r -d '' HOOK_PY <<'PYEOF'
-import asyncio, json, os, sys
+import asyncio, inspect, json, os, sys
 from datetime import datetime, timedelta, timezone
 
 def emit(payload):
@@ -71,6 +71,18 @@ def floor_is_stored(stamp):
         conn.close()
     return found is not None
 
+def not_a_use(tool, arguments):
+    """`arguments`, plus the mark that this read is not a use of the memories.
+
+    Nobody asked for the rows a hook lists. Counted as used, they ranked higher
+    and were listed again at every start (issue #61). The container is rebuilt
+    separately from this hook, so an older server gets the call it knows: its
+    tools, which are the ones imported here, do not accept the parameter.
+    """
+    if 'record_access' in inspect.signature(tool).parameters:
+        return {**arguments, "record_access": False}
+    return arguments
+
 async def main():
     cwd = os.environ.get('NB_CWD', '') or ''
     session_cwd = os.environ.get('NB_SESSION_CWD', '') or cwd
@@ -88,7 +100,7 @@ async def main():
     try:
         recall = await j5_tool(
             "memory_recall",
-            {"project_dir": cwd, "initial_context": 'session-state precompact', "top_k": 10},
+            not_a_use(tools.tool_memory_recall, {"project_dir": cwd, "initial_context": 'session-state precompact', "top_k": 10}),
             tools.tool_memory_recall,
         )
         now = datetime.now(timezone.utc)

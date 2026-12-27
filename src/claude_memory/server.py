@@ -61,6 +61,17 @@ app = Server("claude-memory")
 # purpose. Never set it on a tool that changes the corpus.
 _READ_ONLY = ToolAnnotations(readOnlyHint=True)
 
+# Shared by the two tools that return ranked memories (issue #61).
+_RECORD_ACCESS_SCHEMA: dict = {
+    "type": "boolean",
+    "default": True,
+    "description": (
+        "Whether the returned memories count as used, which raises their rank "
+        "and keeps them from ageing. Leave it out for a search you chose to "
+        "make. False is for automatic listings, such as session-start hooks."
+    ),
+}
+
 
 @app.list_tools()
 async def list_tools() -> list[Tool]:
@@ -171,6 +182,7 @@ async def list_tools() -> list[Tool]:
                             "scope:cross-project. Set False for cross-project diagnostic queries."
                         ),
                     },
+                    "record_access": _RECORD_ACCESS_SCHEMA,
                 },
                 "required": ["query"],
             },
@@ -212,6 +224,7 @@ async def list_tools() -> list[Tool]:
                             "Top-1 result is always returned even if it alone exceeds the budget."
                         ),
                     },
+                    "record_access": _RECORD_ACCESS_SCHEMA,
                 },
                 "required": [],
             },
