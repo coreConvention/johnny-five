@@ -23,15 +23,7 @@ The Docker named volume `johnny-five-data` contains everything: the SQLite DB an
 ./setup/scripts/backup-volume.sh /custom/path      # writes to /custom/path
 ```
 
-What it does (under the hood) while the server runs:
-
-```bash
-umask 077
-docker exec -i johnny-five python - /data \
-  < setup/scripts/volume-snapshot.py > "j5-volume-$(date +%Y%m%d-%H%M%S).tar.gz"
-```
-
-SQLite's own backup makes the copy of the database, so it is safe to run while Claude Code is connected. When the server is stopped, the script runs `tar` in a small container instead. Do not run `tar` or `cp` on the volume yourself while the server runs: a write in between can damage the copy, and you only see that at the restore.
+While the server runs, its container writes the archive (`setup/scripts/volume-snapshot.py`). SQLite's own backup makes the copy of the database, so it is safe to run while Claude Code is connected. When the server is stopped, the script runs `tar` in a small container instead. Do not run `tar` or `cp` on the volume yourself while the server runs: a write in between can damage the copy, and you only see that at the restore.
 
 Snapshots from before this rule (issue #88) can be damaged. To test one:
 

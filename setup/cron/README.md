@@ -177,9 +177,11 @@ $snapshot  = "$targetDir\j5-volume-$timestamp.tar.gz"
 New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
 
 # Through cmd, because PowerShell before 7.4 changes the bytes that it redirects.
-cmd /c "docker exec -i johnny-five python - /data < `"$script`" > `"$snapshot`""
+# The file gets its name when it is complete.
+cmd /c "docker exec -i johnny-five python - /data < `"$script`" > `"$snapshot.partial`""
 
-if ($LASTEXITCODE -ne 0) { Remove-Item $snapshot; throw "Backup failed" }
+if ($LASTEXITCODE -ne 0) { Remove-Item "$snapshot.partial"; throw "Backup failed" }
+Move-Item "$snapshot.partial" $snapshot
 
 $size = (Get-Item $snapshot).Length / 1KB
 Write-Host "Backup written: $snapshot ($size KB)"

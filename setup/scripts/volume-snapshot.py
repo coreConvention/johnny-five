@@ -24,8 +24,11 @@ from pathlib import Path
 def main() -> None:
     folder: Path = Path(sys.argv[1]).resolve()
     db: Path = Path(os.environ.get("MEMORY_DB_PATH") or folder / "memory.db").resolve()
-    name: str = f"./{db.relative_to(folder).as_posix()}"
-    live: set[str] = {name, f"{name}-wal", f"{name}-shm"}
+    live: set[Path] = {db, db.with_name(f"{db.name}-wal"), db.with_name(f"{db.name}-shm")}
+
+    def name(path: Path) -> str:
+        return f"./{path.relative_to(folder).as_posix()}"
+
     with tempfile.TemporaryDirectory() as temp:
         copy: Path = Path(temp) / "memory.db"
         with (
@@ -35,8 +38,12 @@ def main() -> None:
             source.backup(target)
         shutil.copymode(db, copy)
         with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as tar:
-            tar.add(folder, ".", filter=lambda member: None if member.name in live else member)
-            tar.add(copy, name)
+            tar.add(folder, ".", recursive=False)
+            # One by one: tar.add on the folder would look at the live files too,
+            # and the server can remove its -wal and -shm files at any moment.
+            for path in sorted(set(folder.rglob("*")) - live):
+                tar.add(path, name(path), recursive=False)
+            tar.add(copy, name(db))
 
 
 if __name__ == "__main__":

@@ -8,7 +8,9 @@ runs here on real database files.
 
 from __future__ import annotations
 
+import io
 import os
+import runpy
 import sqlite3
 import stat
 import subprocess
@@ -17,6 +19,7 @@ import tarfile
 import threading
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -31,36 +34,40 @@ docker() {
     case "$*" in
         "exec "*" python - /data"|*"tar czf -"*)
             [ "$1" = run ] || cat > "$SENT"
-            ls backups > "$DURING"
+            ls -lA backups > "$DURING"
             [ "$BROKEN" = backup ] && { printf part; return 1; }
             cat "$SOURCE" ;;
-        *"tar tzf -"*) cat > /dev/null; [ "$BROKEN" != snapshot ] ;;
+        *"tar tzf -"*) cat > "$CHECKED"; [ "$BROKEN" != snapshot ] ;;
         *"tar xzf -"*) cat > "$EXTRACTED" ;;
         "ps "*) [ "$BROKEN" != ps ] && printf "$RUNNING" ;;
     esac
 }
-export -f docker
+date() { echo 20260428-103045; }
+export -f docker date
 umask 000
-exec bash "$0" "$@"
+exec bash "$0" "$@" <<< "$ANSWER"
 """
 
 
 class Run:
     """One run of a shell script in a folder of its own."""
 
-    def __init__(self, tmp_path: Path, script: str, *args: str, broken: str = "", running: str = "") -> None:
+    def __init__(self, tmp_path: Path, script: str, *args: str, broken: str = "", running: str = "", answer: str = "") -> None:
         source = tmp_path / "source"
         source.write_bytes(_SNAPSHOT)
         calls = tmp_path / "calls"
         self.extracted = tmp_path / "extracted"
         self.sent = tmp_path / "sent"
         self.during = tmp_path / "during"
+        self.checked = tmp_path / "checked"
         self.result = subprocess.run(
             [_bash_executable(), "-c", _DOCKER, (_SCRIPTS / script).as_posix(), *args],
             cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=60, check=False,
             env={
-                **os.environ, "BROKEN": broken, "RUNNING": running, "SOURCE": source.as_posix(),
-                "CALLS": calls.as_posix(), "SENT": self.sent.as_posix(), "DURING": self.during.as_posix(), "EXTRACTED": self.extracted.as_posix(),
+                **os.environ, "BROKEN": broken, "RUNNING": running, "ANSWER": answer,
+                "SOURCE": source.as_posix(), "CALLS": calls.as_posix(), "SENT": self.sent.as_posix(),
+                "DURING": self.during.as_posix(), "CHECKED": self.checked.as_posix(),
+                "EXTRACTED": self.extracted.as_posix(),
                 "JOHNNY_FIVE_VOLUME": "j5-volume", "JOHNNY_FIVE_CONTAINER": "j5-server",
             },
         )
@@ -113,6 +120,32 @@ def test_only_the_user_can_read_a_backup(tmp_path: Path, running: str) -> None:
     assert oct(stat.S_IMODE(snapshot.stat().st_mode)) == "0o600"
     assert snapshot.stat().st_uid == os.getuid()
     assert oct(stat.S_IMODE(folder.stat().st_mode)) == "0o700"
+    during = Run(tmp_path, "backup-volume.sh", "backups", running=running).during.read_text(encoding="utf-8")
+    [unfinished] = [line for line in during.splitlines() if "partial" in line]
+    assert unfinished.startswith("-rw------- ")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no mode bits")
+def test_a_folder_that_exists_keeps_its_mode(tmp_path: Path) -> None:
+    folder = tmp_path / "backups"
+    folder.mkdir()
+    folder.chmod(0o755)
+    assert Run(tmp_path, "backup-volume.sh", "backups").result.returncode == 0
+    assert oct(stat.S_IMODE(folder.stat().st_mode)) == "0o755"
+
+
+@_SERVER_RUNS
+def test_a_backup_never_replaces_an_earlier_one(tmp_path: Path, running: str) -> None:
+    """Two that start in the same second have the same name."""
+    folder = tmp_path / "backups"
+    folder.mkdir()
+    earlier = folder / "j5-volume-20260428-103045.tar.gz"
+    earlier.write_bytes(b"earlier")
+    run = Run(tmp_path, "backup-volume.sh", "backups", running=running)
+    assert run.result.returncode != 0
+    assert "ERROR" in run.result.stderr
+    assert [p.name for p in folder.iterdir()] == [earlier.name]
+    assert earlier.read_bytes() == b"earlier"
 
 
 @_SERVER_RUNS
@@ -221,6 +254,31 @@ def test_a_snapshot_has_the_latest_change_and_every_other_file(data: Path, tmp_p
         assert not [name for name in tar.getnames() if name.endswith(("-wal", "-shm"))]
 
 
+def test_a_snapshot_never_looks_at_the_files_that_the_server_can_remove(data: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SQLite deletes -wal and -shm when the last connection closes, also between a listing and a look."""
+    look = tarfile.TarFile.gettarinfo
+
+    def gone(self: tarfile.TarFile, name=None, arcname=None, fileobj=None) -> tarfile.TarInfo:  # noqa: ANN001
+        if str(name).endswith(("-wal", "-shm")):
+            raise FileNotFoundError(name)
+        return look(self, name, arcname, fileobj)
+
+    monkeypatch.setattr(tarfile.TarFile, "gettarinfo", gone)
+    monkeypatch.setenv("MEMORY_DB_PATH", str(data / "memory.db"))
+    monkeypatch.setattr(sys, "argv", ["-", str(data)])
+    output = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=output))
+    with closing(sqlite3.connect(data / "memory.db")) as conn:
+        conn.execute("UPDATE memories SET content = 'latest' WHERE id = 1")
+        conn.commit()
+        assert (data / "memory.db-wal").exists()
+        runpy.run_path(str(_SCRIPTS / "volume-snapshot.py"), run_name="__main__")
+
+    output.seek(0)
+    with tarfile.open(fileobj=output) as tar:
+        assert "./memory.db" in tar.getnames()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no mode bits")
 def test_a_snapshot_keeps_the_mode_of_the_database(data: Path, tmp_path: Path) -> None:
     (data / "memory.db").chmod(0o600)
@@ -242,10 +300,21 @@ def saved(tmp_path: Path) -> str:
 def test_restore_unpacks_the_snapshot_after_the_wipe(tmp_path: Path, saved: str) -> None:
     run = Run(tmp_path, "restore-volume.sh", "-y", saved, running=r"j5-server\n")
     assert run.result.returncode == 0, run.result.stderr
-    assert run.extracted.read_bytes() == _SNAPSHOT
+    assert run.checked.read_bytes() == run.extracted.read_bytes() == _SNAPSHOT
     names = ("tzf", "stop j5-server", "rm -rf", "xzf", "start j5-server")
     steps = [name for call in run.calls for name in names if name in call]
     assert steps == list(names)
+
+
+def test_restore_asks_first(tmp_path: Path, saved: str) -> None:
+    """The snapshot is read after the answer, which can take any time, so that it is still the one that is there."""
+    run = Run(tmp_path, "restore-volume.sh", saved, answer="no", running=r"j5-server\n")
+    assert run.result.returncode == 0
+    assert run.work == [] and not any("|stop " in call for call in run.calls)
+
+    run = Run(tmp_path, "restore-volume.sh", saved, answer="yes", running=r"j5-server\n")
+    assert run.result.returncode == 0, run.result.stderr
+    assert run.extracted.read_bytes() == _SNAPSHOT
 
 
 def test_restore_changes_nothing_when_the_snapshot_cannot_be_read(tmp_path: Path, saved: str) -> None:

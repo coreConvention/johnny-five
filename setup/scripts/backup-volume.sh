@@ -56,7 +56,12 @@ else
         alpine \
         tar czf - -C /data . > "$PARTIAL"
 fi
-mv "$PARTIAL" "$SNAPSHOT"
+# -n: another backup in the same second has the same name, and it stays.
+mv -n "$PARTIAL" "$SNAPSHOT" || true
+if [ -e "$PARTIAL" ]; then
+    echo "ERROR: could not save the snapshot as $SNAPSHOT. Is there one with that name?" >&2
+    exit 1
+fi
 
 SIZE_HUMAN="$(du -h "$SNAPSHOT" | cut -f1)"
 echo "Backup written: $SNAPSHOT ($SIZE_HUMAN)"
