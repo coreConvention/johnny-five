@@ -213,7 +213,8 @@ async def list_tools() -> list[Tool]:
                     "top_k": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 100,
+                        # The session-start hook asks for 160 (issue #79).
+                        "maximum": 200,
                         "description": "Maximum number of results to return (default from settings)",
                     },
                     "token_budget": {

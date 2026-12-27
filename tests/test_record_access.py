@@ -11,6 +11,7 @@ The hook Python is executed in-process here, as in test_hook_server_path.py.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from collections.abc import Callable
@@ -18,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import jsonschema
 import pytest
 
 from claude_memory import config
@@ -243,6 +245,26 @@ def test_a_listing_hook_calls_an_older_tool_itself_without_the_parameter(
     out = run_hook(hook)
     assert recorder.recalls == [{}]
     assert _succeeded(hook, out)
+
+
+@pytest.mark.parametrize("hook", LISTING_HOOKS)
+def test_the_server_accepts_what_a_listing_hook_sends(
+    hook: str, run_hook: Callable[..., str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The MCP library refuses a call that its tool's schema does not allow.
+
+    The hook then calls the tool itself, so it still prints its rows, but it
+    first has to load the model, at every session start. The stub server takes
+    anything, so only this check sees it.
+    """
+    Recorder(monkeypatch, knows_parameter=True)
+    schemas = {tool.name: tool.inputSchema for tool in asyncio.run(list_tools())}
+    with StubMemoryServer() as server:
+        server.results = {"memory_recall": {"results": [ROW]}, "memory_store": STORED_FLOOR}
+        run_hook(hook, server.url)
+    assert server.calls
+    for call in server.calls:
+        jsonschema.validate(call["arguments"], schemas[call["name"]])
 
 
 @pytest.mark.parametrize(("knows_parameter", "rows"), [(True, 160), (False, 40)], ids=["current", "older"])
