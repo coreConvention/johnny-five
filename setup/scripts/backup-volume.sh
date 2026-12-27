@@ -8,8 +8,13 @@
 #
 # The output filename includes a UTC timestamp, e.g.
 #   j5-volume-20260428-103045.tar.gz
+# Only the user who runs this can read it: it holds every memory's text.
 
 set -euo pipefail
+umask 077
+
+# Git Bash would hand docker a Windows path instead of the container's /data.
+export MSYS_NO_PATHCONV=1
 
 DEFAULT_DIR="./j5-backups"
 TARGET_DIR="${1:-$DEFAULT_DIR}"
@@ -34,11 +39,14 @@ TARGET_DIR_ABS="$(cd "$TARGET_DIR" && pwd)"
 
 echo "Snapshotting volume '$VOLUME_NAME' → $TARGET_DIR_ABS/$FILENAME"
 
+# Part of a snapshot must not look like one to restore from.
+trap 'rm -f "$TARGET_DIR_ABS/$FILENAME"' EXIT
+# This shell makes the file. A container would make it root's and readable by all.
 docker run --rm \
     -v "$VOLUME_NAME":/data:ro \
-    -v "$TARGET_DIR_ABS":/backup \
     alpine \
-    tar czf "/backup/$FILENAME" -C /data .
+    tar czf - -C /data . > "$TARGET_DIR_ABS/$FILENAME"
+trap - EXIT
 
 SIZE_HUMAN="$(du -h "$TARGET_DIR_ABS/$FILENAME" | cut -f1)"
 echo "Backup written: $TARGET_DIR_ABS/$FILENAME ($SIZE_HUMAN)"

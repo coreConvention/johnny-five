@@ -26,14 +26,16 @@ The Docker named volume `johnny-five-data` contains everything: the SQLite DB, t
 What it does (under the hood):
 
 ```bash
+umask 077
 docker run --rm \
   -v johnny-five-data:/data:ro \
-  -v "$(pwd)":/backup \
   alpine \
-  tar czf "/backup/j5-volume-$(date +%Y%m%d-%H%M%S).tar.gz" -C /data .
+  tar czf - -C /data . > "j5-volume-$(date +%Y%m%d-%H%M%S).tar.gz"
 ```
 
 The `:ro` mount means the script never writes to the live data — safe to run while Claude Code is connected.
+
+A snapshot holds the text of every memory, so only the account that runs the script can read it. On Linux, snapshots from before this rule belong to root and every account can read them; take those over with `sudo chown "$USER" j5-backups/*.tar.gz && chmod 600 j5-backups/*.tar.gz`.
 
 ### Restore from snapshot
 
@@ -45,10 +47,11 @@ The `:ro` mount means the script never writes to the live data — safe to run w
 
 What it does:
 
-1. Stops the johnny-five container if running.
-2. Wipes the existing volume contents.
-3. Extracts the tarball into the volume.
-4. Starts the container.
+1. Reads the whole snapshot once. If that fails, it stops and changes nothing.
+2. Stops the johnny-five container if running.
+3. Wipes the existing volume contents.
+4. Extracts the tarball into the volume.
+5. Starts the container.
 
 The script asks for confirmation before wiping — pass `-y` to skip the prompt for unattended use.
 
@@ -78,6 +81,8 @@ python setup/scripts/memory-export.py > j5-export-$(date +%Y%m%d).json
 python setup/scripts/memory-export.py --project-dir /path/to/project > project-only.json
 python setup/scripts/memory-export.py --tier hot --tier warm > active-only.json
 ```
+
+Your shell makes these files, with its default permissions. On a computer that others use too, run `umask 077` first, so that only you can read them.
 
 What gets exported (per memory):
 

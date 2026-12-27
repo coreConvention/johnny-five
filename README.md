@@ -640,36 +640,18 @@ The SQLite database lives in a Docker named volume (`johnny-five-data`).
 
 ### Create a backup
 
-Quickest path — use the bundled script:
-
 ```bash
 ./setup/scripts/backup-volume.sh                   # writes to ./j5-backups/
 ./setup/scripts/backup-volume.sh ~/j5-backups      # custom target
 ```
 
-Or manually:
-
-```bash
-docker run --rm -v johnny-five-data:/data -v "$(pwd)":/backup alpine \
-  cp /data/memory.db "/backup/johnny-five-backup-$(date +%Y%m%d).db"
-```
-
-Or from a running container:
-
-```bash
-docker exec johnny-five sqlite3 /data/memory.db ".backup '/data/backup.db'"
-docker cp johnny-five:/data/backup.db ./johnny-five-backup.db
-docker exec johnny-five rm /data/backup.db
-```
-
 ### Restore from backup
 
 ```bash
-docker stop johnny-five
-docker run --rm -v johnny-five-data:/data -v "$(pwd)":/backup alpine \
-  cp /backup/johnny-five-backup.db /data/memory.db
-docker start johnny-five
+./setup/scripts/restore-volume.sh j5-backups/j5-volume-20260428-103045.tar.gz
 ```
+
+It asks before it replaces what is in the volume, and it stops and starts the container itself.
 
 ### Migrate to a new machine
 
