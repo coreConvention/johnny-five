@@ -224,17 +224,19 @@ function main() {
   const session = field(payload.session_id);
 
   const { triggers, problem: fileProblem } = loadTriggers();
-  if (fileProblem && !handledRecently(session, LOCAL_TRIGGERS)) {
-    emitContext(
-      EVENT,
-      `memory-context-inject: ${LOCAL_TRIGGERS} is not used: ${fileProblem}. ` +
-        `Until ${path.join(__dirname, LOCAL_TRIGGERS)} is fixed, only the shipped example triggers are in force. Tell the user.`,
-    );
+  const search = searchFor(tool, payload, triggers);
+  if (!search) {
+    // Said on a call that is not looked up: a hook prints one thing, and the
+    // shipped triggers must keep working meanwhile.
+    if (fileProblem && !handledRecently(session, LOCAL_TRIGGERS)) {
+      emitContext(
+        EVENT,
+        `memory-context-inject: ${LOCAL_TRIGGERS} is not used: ${fileProblem}. ` +
+          `Until ${path.join(__dirname, LOCAL_TRIGGERS)} is fixed, only the shipped example triggers are in force. Tell the user.`,
+      );
+    }
     return;
   }
-
-  const search = searchFor(tool, payload, triggers);
-  if (!search) return;
 
   const problem = containerProblem();
   if (problem) {

@@ -356,6 +356,8 @@ def test_a_local_file_that_cannot_be_used_is_reported_once_and_the_shipped_trigg
     """Going quiet would hide that none of the owner's triggers work."""
     (hooks.folder / LOCAL_TRIGGERS).write_text(text, encoding="utf-8")
 
+    # A hook prints one thing. A command with a lookup keeps it, and the next one without gets the notice.
+    assert hooks.use_tool("Bash", {"command": "npm ci"}) == "container reached"
     notice = hooks.use_tool("Bash", {"command": "ls"})
 
     assert notice.startswith(f"memory-context-inject: {LOCAL_TRIGGERS} is not used: {reason}")

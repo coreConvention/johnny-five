@@ -293,7 +293,7 @@ Three hooks turn the search-first rule from advisory into mandatory:
 - On Windows the client sends paths with backslashes, so write `[\\/]` (in JSON `[\\\\/]`) where a path separator goes. The shipped `edit_paths` pattern only has `/`.
 - Only the first 500 bytes of a command or patch are checked.
 - A `"comment"` is allowed at the top level and in a `commands` entry.
-- If the file cannot be used, the hook says so, with the reason, at most once every 5 minutes in a session, and uses the shipped patterns until it is fixed.
+- If the file cannot be used, the hook uses the shipped patterns until it is fixed. It says so, with the reason, on a call it does not look up, at most once every 5 minutes in a session.
 
 ### Bypassing the Stop block
 
