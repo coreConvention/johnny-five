@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Snapshot the johnny-five Docker volume to a tar.gz file.
-# Live-safe: mounts the volume read-only, so the running container is unaffected.
+# Safe while the server runs: its container copies the database (volume-snapshot.py).
 #
 # Usage:
 #   ./backup-volume.sh                   # writes to ./j5-backups/
@@ -19,6 +19,7 @@ export MSYS_NO_PATHCONV=1
 DEFAULT_DIR="./j5-backups"
 TARGET_DIR="${1:-$DEFAULT_DIR}"
 VOLUME_NAME="${JOHNNY_FIVE_VOLUME:-johnny-five-data}"
+CONTAINER_NAME="${JOHNNY_FIVE_CONTAINER:-johnny-five}"
 TIMESTAMP="$(date -u +%Y%m%d-%H%M%S)"
 FILENAME="j5-volume-${TIMESTAMP}.tar.gz"
 
@@ -37,23 +38,29 @@ fi
 mkdir -p "$TARGET_DIR"
 TARGET_DIR_ABS="$(cd "$TARGET_DIR" && pwd)"
 
-echo "Snapshotting volume '$VOLUME_NAME' → $TARGET_DIR_ABS/$FILENAME"
+SNAPSHOT="$TARGET_DIR_ABS/$FILENAME"
+echo "Snapshotting volume '$VOLUME_NAME' → $SNAPSHOT"
 
 # Part of a snapshot must not look like one to restore from.
-trap 'rm -f "$TARGET_DIR_ABS/$FILENAME"' EXIT
+trap 'rm -f "$SNAPSHOT"' EXIT
 # This shell makes the file. A container would make it root's and readable by all.
-docker run --rm \
-    -v "$VOLUME_NAME":/data:ro \
-    alpine \
-    tar czf - -C /data . > "$TARGET_DIR_ABS/$FILENAME"
+if docker ps --filter "volume=$VOLUME_NAME" --format '{{.Names}}' | grep -x "$CONTAINER_NAME" >/dev/null; then
+    docker exec -i "$CONTAINER_NAME" python - /data < "$(dirname "$0")/volume-snapshot.py" > "$SNAPSHOT"
+else
+    # Nothing writes to the database now, so tar cannot read half of a change.
+    docker run --rm \
+        -v "$VOLUME_NAME":/data:ro \
+        alpine \
+        tar czf - -C /data . > "$SNAPSHOT"
+fi
 trap - EXIT
 
-SIZE_HUMAN="$(du -h "$TARGET_DIR_ABS/$FILENAME" | cut -f1)"
-echo "Backup written: $TARGET_DIR_ABS/$FILENAME ($SIZE_HUMAN)"
+SIZE_HUMAN="$(du -h "$SNAPSHOT" | cut -f1)"
+echo "Backup written: $SNAPSHOT ($SIZE_HUMAN)"
 
 # Print restore hint
 cat <<EOF
 
 To restore this snapshot later:
-  ./setup/scripts/restore-volume.sh "$TARGET_DIR_ABS/$FILENAME"
+  ./setup/scripts/restore-volume.sh "$SNAPSHOT"
 EOF

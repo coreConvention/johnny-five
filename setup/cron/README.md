@@ -2,7 +2,7 @@
 
 Examples for running [`backup-volume.sh`](../scripts/backup-volume.sh) automatically. Pick the path that matches your platform.
 
-The volume snapshot is small (~1KB per memory) and the script is live-safe (read-only mount), so a daily or weekly schedule is fine for most setups. Most users: weekly local + monthly off-site copy.
+The volume snapshot is small (~1KB per memory) and the script is safe while the server runs, so a daily or weekly schedule is fine for most setups. Most users: weekly local + monthly off-site copy.
 
 ---
 
@@ -164,27 +164,25 @@ If you prefer WSL:
 
 ### PowerShell-native (no bash)
 
-If you don't want to depend on Git Bash or WSL, here's a PowerShell wrapper that calls Docker directly:
+If you don't want to depend on Git Bash or WSL, here's a PowerShell wrapper that calls Docker directly. The server has to be running:
 
 ```powershell
 # C:\Scripts\j5-backup.ps1
 $ErrorActionPreference = 'Stop'
+$script    = 'C:\path\to\johnny-five\setup\scripts\volume-snapshot.py'
 $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $targetDir = "$env:USERPROFILE\j5-backups"
-$filename  = "j5-volume-$timestamp.tar.gz"
+$snapshot  = "$targetDir\j5-volume-$timestamp.tar.gz"
 
 New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
 
-docker run --rm `
-  -v johnny-five-data:/data:ro `
-  -v "${targetDir}:/backup" `
-  alpine `
-  tar czf "/backup/$filename" -C /data .
+# Through cmd, because PowerShell before 7.4 changes the bytes that it redirects.
+cmd /c "docker exec -i johnny-five python - /data < `"$script`" > `"$snapshot`""
 
-if ($LASTEXITCODE -ne 0) { throw "Backup failed" }
+if ($LASTEXITCODE -ne 0) { Remove-Item $snapshot; throw "Backup failed" }
 
-$size = (Get-Item "$targetDir\$filename").Length / 1KB
-Write-Host "Backup written: $targetDir\$filename ($size KB)"
+$size = (Get-Item $snapshot).Length / 1KB
+Write-Host "Backup written: $snapshot ($size KB)"
 ```
 
 Schedule that PowerShell script via Task Scheduler with action:

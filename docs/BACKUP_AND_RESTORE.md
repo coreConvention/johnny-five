@@ -12,7 +12,7 @@ A **disaster recovery** section at the end covers "I lost the volume" recovery f
 
 ## Mode 1: Volume snapshot (recommended)
 
-The Docker named volume `johnny-five-data` contains everything: the SQLite DB, the WAL journal, sqlite-vec extension state. A `tar` of the volume is a complete, restorable backup.
+The Docker named volume `johnny-five-data` contains everything: the SQLite DB and the files beside it. The script saves all of it in one `tar.gz`.
 
 ### Create a snapshot
 
@@ -23,17 +23,23 @@ The Docker named volume `johnny-five-data` contains everything: the SQLite DB, t
 ./setup/scripts/backup-volume.sh /custom/path      # writes to /custom/path
 ```
 
-What it does (under the hood):
+What it does (under the hood) while the server runs:
 
 ```bash
 umask 077
-docker run --rm \
-  -v johnny-five-data:/data:ro \
-  alpine \
-  tar czf - -C /data . > "j5-volume-$(date +%Y%m%d-%H%M%S).tar.gz"
+docker exec -i johnny-five python - /data \
+  < setup/scripts/volume-snapshot.py > "j5-volume-$(date +%Y%m%d-%H%M%S).tar.gz"
 ```
 
-The `:ro` mount means the script never writes to the live data — safe to run while Claude Code is connected.
+SQLite's own backup makes the copy of the database, so it is safe to run while Claude Code is connected. When the server is stopped, the script runs `tar` in a small container instead. Do not run `tar` or `cp` on the volume yourself while the server runs: a write in between can damage the copy, and you only see that at the restore.
+
+Snapshots from before this rule (issue #88) can be damaged. To test one:
+
+```bash
+mkdir /tmp/j5-test && tar xzf j5-backups/j5-volume-20260428-103045.tar.gz -C /tmp/j5-test
+python -c "import sqlite3; print(sqlite3.connect('/tmp/j5-test/memory.db').execute('PRAGMA integrity_check').fetchone()[0])"   # ok
+rm -r /tmp/j5-test
+```
 
 A snapshot holds the text of every memory, so only the account that runs the script can read it. On Linux, snapshots from before this rule belong to root and every account can read them; take those over with `sudo chown "$USER" j5-backups/*.tar.gz && chmod 600 j5-backups/*.tar.gz`.
 
@@ -63,7 +69,7 @@ The script asks for confirmation before wiping — pass `-y` to skip the prompt 
 | Size | ~1KB per memory + WAL overhead. 1000 memories ≈ 1MB |
 | Portability | Same OS family; tar.gz is universal but volume contents are SQLite-specific |
 | Schema-version safe? | Yes — restored byte-for-byte |
-| Live-safe? | Yes (read-only mount) |
+| Live-safe? | Yes (SQLite's own backup) |
 | Best for | Routine backups, before image upgrades, pre-experiment safety nets |
 
 ---
@@ -176,8 +182,8 @@ If the contents matter (you've been storing secrets — which you shouldn't but 
 
 ```bash
 ./setup/scripts/backup-volume.sh && \
-  gpg --symmetric --cipher-algo AES256 j5-volume-*.tar.gz && \
-  rm j5-volume-*.tar.gz   # remove unencrypted original
+  gpg --symmetric --cipher-algo AES256 j5-backups/j5-volume-*.tar.gz && \
+  rm j5-backups/j5-volume-*.tar.gz   # remove unencrypted original
 ```
 
 Restore: `gpg --decrypt < file.tar.gz.gpg > file.tar.gz` then run `restore-volume.sh`.
