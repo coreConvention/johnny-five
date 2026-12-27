@@ -164,7 +164,7 @@ function handledRecently(session, key) {
 }
 
 const SEARCH_PY = String.raw`
-import asyncio, json, os, sys
+import asyncio, inspect, json, os, sys
 
 def emit(context_str):
     sys.stdout.write(json.dumps({
@@ -184,12 +184,14 @@ async def main():
     except Exception:
         return  # silent on import failure
 
+    arguments = {"query": query, "project_dir": cwd, "top_k": 2, "token_budget": 400}
+    # A trigger always asks the same question, so it finds the same rows. Counted
+    # as used, they would rank higher each time a command matched (issue #61). A
+    # server older than this hook does not accept the parameter.
+    if 'record_access' in inspect.signature(tool_memory_search).parameters:
+        arguments["record_access"] = False
     try:
-        result = await j5_tool(
-            "memory_search",
-            {"query": query, "project_dir": cwd, "top_k": 2, "token_budget": 400},
-            tool_memory_search,
-        )
+        result = await j5_tool("memory_search", arguments, tool_memory_search)
     except Exception:
         return  # silent on search failure
 
