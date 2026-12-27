@@ -363,8 +363,11 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="memory_aging",
             description=(
-                "Run an aging cycle: apply importance decay to stale memories "
-                "and re-evaluate tier placement (hot/warm/cold/archived)."
+                "Not routine maintenance: call it only when the user asks for "
+                "an aging cycle. One call lowers the importance of every "
+                "memory unread for 24 hours, on every call again, and "
+                "re-evaluates every tier (hot/warm/cold/archived). It archives "
+                "some, and an archived memory is no longer found. There is no undo."
             ),
             inputSchema={
                 "type": "object",

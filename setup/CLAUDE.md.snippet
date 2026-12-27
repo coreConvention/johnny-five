@@ -40,7 +40,7 @@ Rule of thumb: if losing this memory would cost the user real time or trust, tag
 
 ### When to Run Maintenance
 
-- Call `memory_aging` periodically (e.g., once per long session) to decay stale memories
+- Do not call `memory_aging` unless the user asks for it. It lowers ratings and archives memories, and it cannot be undone
 - Call `memory_consolidate` if `memory_stats` shows many cold-tier memories
 
 ### Docker Management
