@@ -89,9 +89,15 @@ CHECKPOINT_TAGS = frozenset(('session-state', 'precompact', 'kind:session-state'
 
 # The sections print 11 rows at most. Recall is asked for more because the
 # checkpoints it returns are skipped and the rest arrive in no fixed mix of
-# types. Replayed for issue #63, checkpoints took up to 26 of 40 rows, and 40
-# was the smallest count tried that still filled every section.
-RECALL_ROWS = 40
+# types. What matches the work in hand is mostly project memories and lessons,
+# so preferences come late: on a mature database the third one was at place 83,
+# and 160 was the smallest count tried that left room behind it (issue #79).
+RECALL_ROWS = 160
+
+# For a server that predates record_access. It counts every row it returns as
+# used, so asking it for more would make issue #61 worse. Replayed for issue
+# #63, 40 filled every section there.
+OLDER_SERVER_ROWS = 40
 
 def not_a_use(tool, arguments):
     """`arguments`, plus the mark that this read is not a use of the memories.
@@ -157,12 +163,12 @@ async def main():
     if not initial_context:
         initial_context = query_head(branch_context)
 
+    question = not_a_use(tools.tool_memory_recall, {"project_dir": cwd, "initial_context": initial_context, "top_k": RECALL_ROWS})
+    if 'record_access' not in question:
+        question["top_k"] = OLDER_SERVER_ROWS
+
     try:
-        result = await j5_tool(
-            "memory_recall",
-            not_a_use(tools.tool_memory_recall, {"project_dir": cwd, "initial_context": initial_context, "top_k": RECALL_ROWS}),
-            tools.tool_memory_recall,
-        )
+        result = await j5_tool("memory_recall", question, tools.tool_memory_recall)
     except Exception as e:
         emit(f"session-start-recall: memory_recall failed ({e}). Call it manually with project_dir='{cwd}'.")
         return

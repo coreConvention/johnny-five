@@ -243,3 +243,15 @@ def test_a_listing_hook_calls_an_older_tool_itself_without_the_parameter(
     out = run_hook(hook)
     assert recorder.recalls == [{}]
     assert _succeeded(hook, out)
+
+
+@pytest.mark.parametrize(("knows_parameter", "rows"), [(True, 160), (False, 40)], ids=["current", "older"])
+def test_session_start_asks_an_older_server_for_fewer_rows(
+    knows_parameter: bool, rows: int, run_hook: Callable[..., str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """More rows fill the preferences section (issue #79), but an older server counts each as used."""
+    Recorder(monkeypatch, knows_parameter=knows_parameter)
+    with StubMemoryServer() as server:
+        server.results = {"memory_recall": {"results": [ROW]}}
+        run_hook("session-start-recall.sh", server.url)
+    assert [call["arguments"]["top_k"] for call in server.calls] == [rows]
