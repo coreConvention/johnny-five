@@ -58,7 +58,7 @@ After 3 identical tool failures in a session, the `tool-failure-tracker.js` Post
 | `user-prompt-correction.sh` | `UserPromptSubmit` | Search J5 on correction signals, and once with a session's first message | `~/.claude/hooks/` |
 | `tool-failure-tracker.js` | `PostToolUse` | Advise after 3 same-signature failures | `~/.claude/hooks/` |
 
-If a hook isn't firing: `cat ~/.claude/settings.json | jq '.hooks'` to verify it's registered. The `~/.claude/hooks/` files must be `chmod +x`.
+If a hook isn't firing: `cat ~/.claude/settings.json | jq '.hooks'` to verify it's registered. The `~/.claude/hooks/` files must be `chmod +x`. `user-prompt-correction.sh` and `memory-context-inject.sh` only start Node on the `.js` file of the same name beside them.
 
 ## Pre-compaction: how to do it right
 

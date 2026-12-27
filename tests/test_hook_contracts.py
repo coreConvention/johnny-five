@@ -12,6 +12,8 @@ from typing import Any
 
 import pytest
 
+from tests.fake_commands import path_with_fake_docker
+
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOKS_DIR = ROOT / "setup" / "hooks"
@@ -29,8 +31,11 @@ HOOK_FILES = (
 )
 
 RUNTIME_FILES = HOOK_FILES + (
+    "memory-context-inject.js",
+    "user-prompt-correction.js",
     "lib/j5-runtime.sh",
     "lib/j5-runtime.js",
+    "lib/j5-server-tool.py",
 )
 
 FIXTURE_REQUIRED_FIELDS: dict[str, set[str]] = {
@@ -98,6 +103,14 @@ def _fixture(name: str) -> dict[str, Any]:
     return json.loads((FIXTURES_DIR / name).read_text(encoding="utf-8"))
 
 
+def _node_executable() -> str:
+    node = shutil.which("node")
+    if node is None and os.name == "nt":
+        node = str(Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "nodejs" / "node.exe")
+    assert node is not None
+    return node
+
+
 def _run_node_hook(
     hook_name: str,
     payload: dict[str, Any],
@@ -112,12 +125,8 @@ def _run_node_hook(
     env = os.environ.copy()
     env["HOME"] = str(temp_home)
     env["USERPROFILE"] = str(temp_home)
-    node = shutil.which("node")
-    if node is None and os.name == "nt":
-        node = str(Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "nodejs" / "node.exe")
-    assert node is not None
     return subprocess.run(
-        [node, str(deployed_hooks / hook_name)],
+        [_node_executable(), str(deployed_hooks / hook_name)],
         input=json.dumps(payload),
         text=True,
         capture_output=True,
@@ -155,32 +164,12 @@ def _run_correction_hook(
     temp_home: Path,
 ) -> subprocess.CompletedProcess[str]:
     deployed_hooks = temp_home / "hooks"
-    deployed_hooks.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(HOOKS_DIR / "user-prompt-correction.sh", deployed_hooks)
-    shutil.copytree(HOOKS_DIR / "lib", deployed_hooks / "lib", dirs_exist_ok=True)
-
-    bash = _bash_executable()
-
-    hook_path = _git_bash_path(deployed_hooks / "user-prompt-correction.sh")
-    wrapper = r'''
-docker() {
-    if [ "$1" = "ps" ]; then
-        printf 'johnny-five\n'
-        return 0
-    fi
-    if [ "$1" = "exec" ]; then
-        cat >/dev/null
-        printf '%s' '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"synthetic correction search"}}'
-        return 0
-    fi
-    return 1
-}
-export -f docker
-"$1"
-'''
+    shutil.copytree(HOOKS_DIR, deployed_hooks)
+    answer = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "synthetic correction search"}}
     return subprocess.run(
-        [bash, "-c", wrapper, "j5-test", hook_path],
+        [_bash_executable(), "-c", _git_bash_path(deployed_hooks / "user-prompt-correction.sh")],
         input=json.dumps(payload),
+        env=_clean_env({"PATH": path_with_fake_docker(temp_home / "bin"), "J5_TEST_ANSWER": json.dumps(answer)}),
         text=True,
         capture_output=True,
         check=False,
@@ -301,10 +290,16 @@ def _files_a_document_installs(text: str) -> set[str]:
 
 
 def _files_a_hook_loads(hook: Path) -> set[str]:
-    """The runtime files a hook loads from beside itself."""
+    """The files a hook loads from the folder it is installed in, and what those load in turn."""
     text = hook.read_text(encoding="utf-8")
     loaded = set(re.findall(r'source "\$SCRIPT_DIR/(lib/[\w.-]+)"', text))
     loaded |= {f"{name}.js" for name in re.findall(r"require\('\./(lib/[\w-]+)'\)", text)}
+    if 'exec node "${0%.sh}.js"' in text:
+        script = hook.with_suffix(".js")
+        loaded |= {script.name} | _files_a_hook_loads(script)
+    for library in [name for name in loaded if name.startswith("lib/")]:
+        if "j5-server-tool.py" in (HOOKS_DIR / library).read_text(encoding="utf-8"):
+            loaded.add("lib/j5-server-tool.py")
     return loaded
 
 
@@ -484,9 +479,9 @@ def test_correction_hook_matches_codex_correction_prompt(tmp_path: Path) -> None
 
 # ---------------------------------------------------------------------------
 # First-message lookup (issue #65). The prompt hook looks up memories with the
-# text of a session's first message, once. Here the whole hook runs: bash, the
-# Python it starts on the host, and the Python it pipes to `docker exec`, which
-# a stub runs against a stand-in for the engine that records each search.
+# text of a session's first message, once. Here the whole hook runs, with the
+# Python it pipes to `docker exec`, which a stand-in runs on the host against a
+# stand-in for the engine that records each search.
 # ---------------------------------------------------------------------------
 
 _FAKE_ENGINE = '''
@@ -496,37 +491,6 @@ async def tool_memory_search(**kwargs):
     with open(os.environ["J5_TEST_SEARCHES"], "a", encoding="utf-8") as log:
         log.write(json.dumps({"kwargs": kwargs}) + "\\n")
     return {"results": json.loads(os.environ["J5_TEST_ROWS"])}
-'''
-
-# `docker exec` runs the piped Python on the host. Only variables the hook
-# forwards with -e are left set, since nothing else would reach the container.
-_DOCKER_RUNS_THE_PIPED_PYTHON = r'''
-docker() {
-    if [ "$1" = "ps" ]; then
-        printf 'johnny-five\n'
-        return 0
-    fi
-    if [ "$1" = "exec" ]; then
-        local forwarded=" "
-        while [ $# -gt 0 ]; do
-            if [ "$1" = "-e" ]; then
-                forwarded="$forwarded$2 "
-                shift
-            fi
-            shift
-        done
-        (
-            for name in NB_CWD NB_QUERY J5_SERVER_URL; do
-                case "$forwarded" in *" $name "*) ;; *) unset "$name" ;; esac
-            done
-            PYTHONPATH="$J5_TEST_ENGINE" python -
-        )
-        return $?
-    fi
-    return 1
-}
-export -f docker
-"$1"
 '''
 
 _FIRST_MESSAGE_ROWS: list[dict[str, Any]] = [
@@ -540,9 +504,8 @@ class _PromptHook:
 
     def __init__(self, tmp_path: Path) -> None:
         self.hooks = tmp_path / "hooks"
-        self.hooks.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(HOOKS_DIR / "user-prompt-correction.sh", self.hooks)
-        shutil.copytree(HOOKS_DIR / "lib", self.hooks / "lib", dirs_exist_ok=True)
+        shutil.copytree(HOOKS_DIR, self.hooks)
+        self.path = path_with_fake_docker(tmp_path / "bin")
         self.engine = tmp_path / "engine"
         (self.engine / "claude_memory" / "mcp").mkdir(parents=True)
         (self.engine / "claude_memory" / "__init__.py").write_text("", encoding="utf-8")
@@ -558,17 +521,12 @@ class _PromptHook:
         if session_id is not None:
             payload["session_id"] = session_id
         result = subprocess.run(
-            [
-                _bash_executable(),
-                "-c",
-                _DOCKER_RUNS_THE_PIPED_PYTHON,
-                "j5-test",
-                _git_bash_path(self.hooks / "user-prompt-correction.sh"),
-            ],
+            [_bash_executable(), "-c", _git_bash_path(self.hooks / "user-prompt-correction.sh")],
             input=json.dumps(payload),
             cwd=self.cwd,
             env=_clean_env(
                 {
+                    "PATH": self.path,
                     "J5_TEST_ENGINE": str(self.engine),
                     "J5_TEST_SEARCHES": str(self.log),
                     "J5_TEST_ROWS": json.dumps(_FIRST_MESSAGE_ROWS),
@@ -670,6 +628,8 @@ def test_a_first_message_that_reads_like_a_correction_gets_one_lookup(tmp_path: 
 # ---------------------------------------------------------------------------
 # Project scope resolution (issue #38). The server matches project_dir by exact
 # path, so every checkout of a repository must resolve to its main checkout.
+# The shell hooks and the Node hooks each have the rule in their own language,
+# and both are held to the same cases.
 # ---------------------------------------------------------------------------
 
 
@@ -738,15 +698,38 @@ def _run_runtime(
     )
 
 
+def _run_node_runtime(
+    script: str,
+    *args: str,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Load the Node runtime as `j5` and run a snippet against it; `args` holds the arguments."""
+    lib = json.dumps((HOOKS_DIR / "lib" / "j5-runtime.js").as_posix())
+    return subprocess.run(
+        [_node_executable(), "-e", f"const j5 = require({lib}); const args = process.argv.slice(1);\n{script}", *args],
+        cwd=cwd,
+        env=_clean_env(env),
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+
+
 def _resolve_project(
     payload_cwd: str,
     *,
     cwd: Path,
     env: dict[str, str] | None = None,
 ) -> str:
-    result = _run_runtime('j5_project_cwd "$1"', payload_cwd, cwd=cwd, env=env)
-    assert result.returncode == 0, result.stderr
-    return result.stdout
+    """The project both runtimes resolve to, after checking that it is the same one."""
+    shell = _run_runtime('j5_project_cwd "$1"', payload_cwd, cwd=cwd, env=env)
+    node = _run_node_runtime("process.stdout.write(j5.projectDir(args[0]));", payload_cwd, cwd=cwd, env=env)
+    assert (shell.returncode, node.returncode) == (0, 0), shell.stderr + node.stderr
+    assert node.stdout == shell.stdout
+    return node.stdout
 
 
 def test_project_dir_of_main_checkout_is_unchanged(repo_with_worktree: tuple[Path, Path]) -> None:
@@ -1109,8 +1092,14 @@ def test_canonical_container_check(containers: str, expected: str, tmp_path: Pat
     )
 
     result = _run_runtime(script, cwd=tmp_path, env={"J5_TEST_CONTAINERS": containers})
+    node = _run_node_runtime(
+        "const problem = j5.containerProblem(); process.stdout.write(problem ? `REFUSE:${problem}` : 'ATTACH');",
+        cwd=tmp_path,
+        env={"J5_TEST_CONTAINERS": containers, "PATH": path_with_fake_docker(tmp_path / "bin")},
+    )
 
     assert result.stdout == expected
+    assert node.stdout == expected
 
 
 def test_known_siblings_match_the_compose_services() -> None:
@@ -1122,10 +1111,14 @@ def test_known_siblings_match_the_compose_services() -> None:
     runtime_match = re.search(r'^J5_KNOWN_SIBLINGS="([^"]*)"$', runtime, re.MULTILINE)
     assert runtime_match is not None
     runtime_siblings = set(runtime_match.group(1).split("|"))
+    node_runtime = (HOOKS_DIR / "lib" / "j5-runtime.js").read_text(encoding="utf-8")
+    node_match = re.search(r"^const KNOWN_SIBLINGS = \[([^\]]*)\];$", node_runtime, re.MULTILINE)
+    assert node_match is not None
+    node_siblings = set(re.findall(r"'([^']+)'", node_match.group(1)))
     installer_siblings = set(_load_installer_module().J5_KNOWN_SIBLINGS)
 
     assert "johnny-five" in services
-    assert services - {"johnny-five"} == runtime_siblings == installer_siblings
+    assert services - {"johnny-five"} == runtime_siblings == node_siblings == installer_siblings
 
 
 # ---------------------------------------------------------------------------
@@ -1137,30 +1130,19 @@ def test_known_siblings_match_the_compose_services() -> None:
 
 _STAND_IN_MODULE = "open(__file__ + '.ran', 'w').close()\nraise ImportError('planted module')\n"
 
-_DOCKER_ANSWERS_EVERY_EXEC = r'''
-docker() {
-    if [ "$1" = "ps" ]; then
-        printf '%s\n' $J5_TEST_CONTAINERS
-        return 0
-    fi
-    if [ "$1" = "exec" ]; then
-        cat >/dev/null
-        printf '%s' '{"hookSpecificOutput":{"hookEventName":"Stub","additionalContext":"container reached"}}'
-        return 0
-    fi
-    return 1
-}
-export -f docker
-"$1"
-'''
+_CONTAINER_REACHED = '{"hookSpecificOutput":{"hookEventName":"Stub","additionalContext":"container reached"}}'
 
 
 class _HooksInAPlantedProject:
-    """The shell hooks deployed to a temporary home, run inside a project that plants `json.py`."""
+    """The hooks deployed to a temporary home, run inside a project that plants `json.py`.
+
+    What a project could plant against the Node hooks is in test_hot_path_hooks.py.
+    """
 
     def __init__(self, tmp_path: Path) -> None:
         self.hooks = tmp_path / "home" / "hooks"
         shutil.copytree(HOOKS_DIR, self.hooks)
+        self.path = path_with_fake_docker(tmp_path / "bin")
         self.project = tmp_path / "project"
         self.project.mkdir()
         (self.project / "json.py").write_text(_STAND_IN_MODULE, encoding="utf-8")
@@ -1170,10 +1152,15 @@ class _HooksInAPlantedProject:
 
     def run(self, hook_name: str, payload: dict[str, Any], containers: str = "johnny-five") -> str:
         result = subprocess.run(
-            [_bash_executable(), "-c", _DOCKER_ANSWERS_EVERY_EXEC, "j5-test", _git_bash_path(self.hooks / hook_name)],
+            [_bash_executable(), "-c", _git_bash_path(self.hooks / hook_name)],
             input=json.dumps(payload | {"cwd": str(self.project)}),
             cwd=self.project,
-            env=_clean_env({"J5_TEST_CONTAINERS": containers, "GIT_CEILING_DIRECTORIES": str(self.project.parent)}),
+            env=_clean_env({
+                "PATH": self.path,
+                "J5_TEST_CONTAINERS": containers,
+                "J5_TEST_ANSWER": _CONTAINER_REACHED,
+                "GIT_CEILING_DIRECTORIES": str(self.project.parent),
+            }),
             text=True,
             encoding="utf-8",
             capture_output=True,
@@ -1299,8 +1286,8 @@ def test_every_host_side_python_helper_runs_isolated(script: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Hooks ask the running memory server (issue #68). End to end: bash sends the
-# shared prelude and the hook's own script to `docker exec`, which a stub runs
+# Hooks ask the running memory server (issue #68). End to end: the hook sends
+# the shared prelude and its own script to `docker exec`, which a stand-in runs
 # on the host against a stand-in engine. A stand-in server answers on loopback.
 # ---------------------------------------------------------------------------
 
@@ -1313,39 +1300,8 @@ async def tool_memory_search(**kwargs):
     return {"results": [{"id": "e1", "type": "lesson", "tags": [], "content": "FROM THE IN-PROCESS TOOL", "score": 0.9, "lexical_score": 0.5}]}
 '''
 
-_DOCKER_RUNS_WHAT_IT_IS_SENT = r'''
-docker() {
-    if [ "$1" = "ps" ]; then
-        printf 'johnny-five\n'
-        return 0
-    fi
-    if [ "$1" = "exec" ]; then
-        local forwarded=" "
-        while [ $# -gt 0 ]; do
-            if [ "$1" = "-e" ]; then
-                forwarded="$forwarded$2 "
-                shift
-            fi
-            shift
-        done
-        (
-            # Only what the hook forwards with -e reaches a real container.
-            for name in NB_CWD NB_QUERY J5_SERVER_URL; do
-                case "$forwarded" in *" $name "*) ;; *) unset "$name" ;; esac
-            done
-            PYTHONPATH="$J5_TEST_ENGINE" python -
-        )
-        return $?
-    fi
-    return 1
-}
-export -f docker
-"$1"
-'''
-
-
 def _run_correction_lookup(
-    tmp_path: Path, server_url: str, *, first_message: bool = False, library: bytes | None = None,
+    tmp_path: Path, server_url: str, *, first_message: bool = False, server_tool: bool = True,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Run the prompt hook end to end; return what it printed and the in-process tool calls.
 
@@ -1358,8 +1314,8 @@ def _run_correction_lookup(
         # The session already had its first message.
         (hooks / "state").mkdir(exist_ok=True)
         (hooks / "state" / "first-message-s-68").write_text("", encoding="utf-8")
-    if library is not None:
-        (hooks / "lib" / "j5-runtime.sh").write_bytes(library)
+    if not server_tool:
+        (hooks / "lib" / "j5-server-tool.py").unlink()
     engine = tmp_path / "engine"
     (engine / "claude_memory" / "mcp").mkdir(parents=True)
     (engine / "claude_memory" / "__init__.py").write_text("", encoding="utf-8")
@@ -1370,10 +1326,11 @@ def _run_correction_lookup(
     project.mkdir()
 
     result = subprocess.run(
-        [_bash_executable(), "-c", _DOCKER_RUNS_WHAT_IT_IS_SENT, "j5-test", _git_bash_path(hooks / "user-prompt-correction.sh")],
+        [_bash_executable(), "-c", _git_bash_path(hooks / "user-prompt-correction.sh")],
         input=json.dumps({"session_id": "s-68", "cwd": str(project), "hook_event_name": "UserPromptSubmit", "prompt": "Actually, that is wrong."}),
         cwd=project,
         env=_clean_env({
+            "PATH": path_with_fake_docker(tmp_path / "bin"),
             "J5_TEST_ENGINE": str(engine),
             "J5_TEST_IN_PROCESS_LOG": str(log),
             "J5_SERVER_URL": server_url,
@@ -1424,21 +1381,33 @@ def test_a_hook_falls_back_to_the_in_process_tool_end_to_end(first_message: bool
 
 
 @_BOTH_LOOKUPS
-def test_a_hook_with_an_older_runtime_library_still_looks_up(first_message: bool, tmp_path: Path) -> None:
-    """Installed copies fall behind; a new hook beside an old library must not break."""
+def test_a_hook_installed_without_the_server_tool_still_looks_up(first_message: bool, tmp_path: Path) -> None:
+    """Installed copies fall behind; a hook beside an incomplete library must not break."""
     from tests.hook_python import StubMemoryServer
-
-    current = (HOOKS_DIR / "lib" / "j5-runtime.sh").read_text(encoding="utf-8")
-    start = current.index("IFS= read -r -d '' J5_SERVER_TOOL_PY <<'J5PY'")
-    older = current[:start] + current[current.index("\nJ5PY\n", start) + len("\nJ5PY\n"):]
-    assert "J5_SERVER_TOOL_PY <<" not in older
 
     with StubMemoryServer() as server:
         context, in_process_calls = _run_correction_lookup(
-            tmp_path, server.url, first_message=first_message, library=older.encode("utf-8"),
+            tmp_path, server.url, first_message=first_message, server_tool=False,
         )
 
     assert "FROM THE IN-PROCESS TOOL" in context
     assert context.startswith(_FIRST_MESSAGE_HEADING) == first_message
     assert len(in_process_calls) == 1
     assert server.calls == []
+
+
+@pytest.mark.parametrize("installed", [True, False], ids=["installed", "missing"])
+def test_the_shell_runtime_reads_the_server_tool_from_its_file(installed: bool, tmp_path: Path) -> None:
+    """The shell hooks send the same file. Left empty, it makes them call the tool in their own process."""
+    lib = tmp_path / "hooks" / "lib"
+    shutil.copytree(HOOKS_DIR / "lib", lib)
+    if not installed:
+        (lib / "j5-server-tool.py").unlink()
+
+    result = subprocess.run(
+        [_bash_executable(), "-c", f'source "{_git_bash_path(lib / "j5-runtime.sh")}"\nprintf "%s" "$J5_SERVER_TOOL_PY"'],
+        cwd=tmp_path, env=_clean_env(), capture_output=True, check=False, timeout=30,
+    )
+
+    assert result.stdout == ((HOOKS_DIR / "lib" / "j5-server-tool.py").read_bytes() if installed else b"")
+    assert result.stderr == b""

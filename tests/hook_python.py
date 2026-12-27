@@ -1,14 +1,15 @@
 """Helpers for running the Python that the shell hooks pipe into the container.
 
-Not a test module. The hooks send ``python -`` a small shared prelude from
-``setup/hooks/lib/j5-runtime.sh`` followed by their own block; ``hook_python``
-rebuilds that text. ``StubMemoryServer`` stands in for the memory server's
+Not a test module. The hooks send ``python -`` a small shared prelude,
+``setup/hooks/lib/j5-server-tool.py``, followed by their own block;
+``hook_python`` rebuilds that text. ``StubMemoryServer`` stands in for the memory server's
 Streamable HTTP endpoint and records each tool call it receives.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -32,12 +33,21 @@ def heredoc(text: str, marker: str) -> str:
 
 def server_tool_prelude() -> str:
     """The Python every hook block is prefixed with: how to ask the running server."""
-    return heredoc((HOOKS_DIR / "lib" / "j5-runtime.sh").read_text(encoding="utf-8"), "J5PY")
+    return (HOOKS_DIR / "lib" / "j5-server-tool.py").read_text(encoding="utf-8")
 
 
 def hook_python(hook_name: str, marker: str = "PYEOF") -> str:
-    """What ``python -`` receives from ``hook_name``: the prelude, then the hook's own block."""
-    block: str = heredoc((HOOKS_DIR / hook_name).read_text(encoding="utf-8"), marker)
+    """What ``python -`` receives from ``hook_name``: the prelude, then the hook's own block.
+
+    ``marker`` names the block: a here-document in a shell hook, a constant in a Node one.
+    """
+    source: str = (HOOKS_DIR / hook_name).read_text(encoding="utf-8")
+    if hook_name.endswith(".js"):
+        found = re.search(rf"^const {marker} = String\.raw`\n(.*?)^`;$", source, re.DOTALL | re.MULTILINE)
+        assert found is not None, f"{hook_name} has no {marker}"
+        block: str = found.group(1)
+    else:
+        block = heredoc(source, marker)
     return server_tool_prelude() + "\n" + block
 
 

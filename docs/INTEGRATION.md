@@ -42,8 +42,8 @@ You do **not** need to do all four at once. Tier 1 is enough to start seeing val
 
 - Docker (any recent version; Docker Desktop or native).
 - Claude Code or Codex installed.
-- Python ≥ 3.8 on PATH (used by a couple of the hook scripts for JSON parsing; if you're on a dev machine it's almost certainly there).
-- Node ≥ 18 on PATH *if* you enable the Tier 3 `tool-failure-tracker.js` hook.
+- Python ≥ 3.8 on PATH (used by the Tier 2 hook scripts for JSON parsing; if you're on a dev machine it's almost certainly there).
+- Node ≥ 18 on PATH *if* you enable Tier 3 or 4. All of their hooks run on it.
 - Git Bash on Windows (MSYS/MinGW). PowerShell alone won't run the `.sh` hook scripts.
 
 ---
@@ -120,7 +120,7 @@ Set `J5_SERVER_URL` if the server inside the container listens on another port. 
 
 ### How hooks choose `project_dir`
 
-Johnny-Five keeps a project memory only for requests with the same `project_dir`, compared as a path (case and slash style fold on Windows). Every checkout of a repository must therefore send the same directory. All hooks resolve it through `j5_project_cwd` in [`setup/hooks/lib/j5-runtime.sh`](../setup/hooks/lib/j5-runtime.sh), in this order:
+Johnny-Five keeps a project memory only for requests with the same `project_dir`, compared as a path (case and slash style fold on Windows). Every checkout of a repository must therefore send the same directory. All hooks resolve it the same way, through `j5_project_cwd` in [`setup/hooks/lib/j5-runtime.sh`](../setup/hooks/lib/j5-runtime.sh) or `projectDir` in [`setup/hooks/lib/j5-runtime.js`](../setup/hooks/lib/j5-runtime.js), in this order:
 
 1. **`J5_PROJECT_DIR`**, when set, is used as-is. Set it for a separate clone, which git cannot link to the main checkout.
 2. **Inside a git repository, the main checkout**: the parent of `git rev-parse --path-format=absolute --git-common-dir`. A linked worktree, the main checkout and any subdirectory of either all give the same answer.
@@ -141,10 +141,10 @@ Repositories whose git directory is not a `.git` folder in the main checkout (ba
    mkdir -p ~/.claude/hooks/lib
    cp setup/hooks/precompact-enforce.sh ~/.claude/hooks/
    cp setup/hooks/session-start-recall.sh ~/.claude/hooks/
-   cp setup/hooks/lib/j5-runtime.sh setup/hooks/lib/j5-runtime.js ~/.claude/hooks/lib/
+   cp setup/hooks/lib/j5-runtime.sh setup/hooks/lib/j5-runtime.js setup/hooks/lib/j5-server-tool.py ~/.claude/hooks/lib/
    chmod +x ~/.claude/hooks/*.sh
    ```
-   Every hook loads `lib/j5-runtime.sh` or `lib/j5-runtime.js` from the folder it is installed in. Without them a hook exits quietly and prints nothing.
+   Every hook loads `lib/j5-runtime.sh` or `lib/j5-runtime.js` from the folder it is installed in. Without its library a hook adds nothing to the session. `lib/j5-server-tool.py` is what the hooks send to the container to ask the running server; without it every lookup loads the model again, which takes 6 to 7 seconds.
 2. **Replace (or merge)** your `~/.claude/settings.json` hooks with [`setup/hooks.json.enforced.snippet`](../setup/hooks.json.enforced.snippet). The key additions:
    - `SessionStart` command hook points to `session-start-recall.sh`.
    - `PreCompact` is a two-hook chain: existing prompt + new command.
@@ -189,9 +189,11 @@ Two more command-type hooks:
 1. **Copy the scripts**. They load the `lib/` files copied in the Tier 2 step:
    ```bash
    cp setup/hooks/user-prompt-correction.sh ~/.claude/hooks/
+   cp setup/hooks/user-prompt-correction.js ~/.claude/hooks/
    cp setup/hooks/tool-failure-tracker.js ~/.claude/hooks/
    chmod +x ~/.claude/hooks/user-prompt-correction.sh
    ```
+   The settings name the `.sh` file. It only starts Node on the `.js` file beside it, so the two go together.
 2. **Extend** `~/.claude/settings.json` with the `UserPromptSubmit` and `PostToolUse` entries from [`setup/hooks.json.enforced.snippet`](../setup/hooks.json.enforced.snippet). If you already have other `PostToolUse` hooks (e.g. a context-monitor), **add** the tool-failure-tracker to the array rather than replacing.
 3. **Verify** with synthetic payloads:
    ```bash
@@ -238,7 +240,7 @@ Tier 3 *searches* on a correction and *advises* after repeat failures, but nothi
 
 Three hooks turn the search-first rule from advisory into mandatory:
 
-- `memory-context-inject.sh` (**PreToolUse**) — before an `Edit`/`Write` on a risky code path, or a curated risky `Bash` command, it runs `memory_search` (top-2, `token_budget=400`, score ≥ 0.55 gate) and injects the hits as `additionalContext`, so prior lessons appear *before* the model acts. A 5-minute per-key cache prevents re-firing on consecutive edits. **The path glob and command patterns in this script are generic examples — tune them to your codebase's footguns.**
+- `memory-context-inject.sh` (**PreToolUse**) — before an `Edit`/`Write` on a risky code path, or a curated risky `Bash` command, it runs `memory_search` (top-2, `token_budget=400`, score ≥ 0.55 gate) and injects the hits as `additionalContext`, so prior lessons appear *before* the model acts. A 5-minute per-key cache prevents re-firing on consecutive edits. **The shipped path and command patterns are generic examples — put the ones for your codebase's footguns in a [local trigger file](#your-own-triggers).**
 - `memory-discipline-track.js` (**PostToolUse**) — counts edits / memory writes (stores and updates) / searches for the turn into `~/.claude/hooks/state/memory-discipline-<session>.json`. Never blocks; it only feeds the enforcer.
 - `memory-discipline-enforce.js` (**command-type Stop**) — reads that state file and **blocks Stop** when either: (Gate 1) the turn had ≥ 3 edits and 0 memory writes (`memory_store` or `memory_update`; updating an existing lesson counts), or (Gate 2) a correction fired this turn (`user-prompt-correction.sh` set `correction_seen`) and no `memory_search` has happened since. The block message tells the model exactly what to do.
 
@@ -247,12 +249,13 @@ Three hooks turn the search-first rule from advisory into mandatory:
 1. **Copy the scripts**. They load the `lib/` files copied in the Tier 2 step:
    ```bash
    cp setup/hooks/memory-context-inject.sh ~/.claude/hooks/
+   cp setup/hooks/memory-context-inject.js ~/.claude/hooks/
    cp setup/hooks/memory-discipline-track.js ~/.claude/hooks/
    cp setup/hooks/memory-discipline-enforce.js ~/.claude/hooks/
    chmod +x ~/.claude/hooks/memory-context-inject.sh
    ```
 2. **Extend** `~/.claude/settings.json` with the `PreToolUse` and `Stop` entries and the **added** `PostToolUse` `memory-discipline-track.js` from [`setup/hooks.json.enforced.snippet`](../setup/hooks.json.enforced.snippet). If you already have `PostToolUse` hooks, **add** the tracker to the array rather than replacing it.
-3. **Customize** `memory-context-inject.sh` — its trigger glob (`/(src|lib|...)/...`) and Bash command patterns are placeholders. Point them at the files and commands in *your* repo where a forgotten convention actually bites.
+3. **Write [your own triggers](#your-own-triggers)**. The shipped ones are placeholders. Point yours at the files and commands in *your* repo where a forgotten convention actually bites.
 4. **Verify** the Stop enforcer with a synthetic state file:
    ```bash
    # simulate a heavy turn with no store, then attempt Stop
@@ -261,6 +264,36 @@ Three hooks turn the search-first rule from advisory into mandatory:
    echo '{"session_id":"test"}' | node ~/.claude/hooks/memory-discipline-enforce.js
    # expect: {"decision":"block","reason":"Memory-discipline check: this turn made 5 file edits ..."}
    ```
+
+### Your own triggers
+
+`memory-context-inject` reads them from `memory-context-triggers.local.json` in the folder it is installed in: `~/.claude/hooks/` for Claude Code, `~/.codex/hooks/` for Codex. Nothing in this repository has that name, so installing newer hooks never touches it. Do not edit the hook itself: the next install would overwrite your patterns.
+
+```json
+{
+  "edit_tools": ["Edit", "Write"],
+  "edit_paths": ["[\\\\/]migrations[\\\\/].*\\.sql$", "[\\\\/]api[\\\\/].*\\.(ts|py)$"],
+  "patch_paths": ["migrations[\\\\/]\\S+\\.sql"],
+  "commands": [
+    { "pattern": "\\bmake\\s+deploy\\b", "query": "deploy checklist rollback", "key": "bash:deploy" },
+    { "pattern": "\\bterraform\\s+(apply|destroy)\\b", "query": "terraform state lock gotchas", "key": "bash:terraform" }
+  ]
+}
+```
+
+| Section | What it holds |
+|---|---|
+| `edit_tools` | The tools whose target file is checked. The tool must also be in the `matcher` of your settings. |
+| `edit_paths` | Patterns for the file's full path. The search uses the file's name and its folder's name. |
+| `patch_paths` | Patterns for the text of a Codex patch. The part that matches is taken as the file's path. |
+| `commands` | Shell commands. The first pattern that matches decides: `query` is what is searched for, and `key` names the trigger in the output and in the 5-minute cache. |
+
+- A section you write **replaces** the shipped one. A section you leave out keeps the shipped patterns, which are at the top of [`memory-context-inject.js`](../setup/hooks/memory-context-inject.js). An empty list turns a section off.
+- Patterns are JavaScript regular expressions. They ignore case and are matched against one line at a time. Write `\s` for a space, not grep's `[[:space:]]`. In JSON every backslash is doubled.
+- On Windows the client sends paths with backslashes, so write `[\\/]` (in JSON `[\\\\/]`) where a path separator goes. The shipped `edit_paths` pattern only has `/`.
+- Only the first 500 bytes of a command or patch are checked.
+- A `"comment"` is allowed at the top level and in a `commands` entry.
+- If the file cannot be used, the hook uses the shipped patterns until it is fixed. It says so, with the reason, on a call it does not look up, at most once every 5 minutes in a session.
 
 ### Bypassing the Stop block
 
@@ -497,13 +530,17 @@ A lookup that reaches the running server takes about a second. Two things make o
 
 Pre-download: `docker exec johnny-five python -c "from claude_memory.embeddings.encoder import get_encoder; get_encoder('all-MiniLM-L6-v2').encode('warmup')"` at container start.
 
+### A hook reports `node: not found`
+
+The Tier 3 and 4 hooks run on Node, and the shell the client starts them in has none on its PATH. Install Node 18 or newer, or add its folder to the PATH the client starts with. Until then those hooks do nothing; they do not block the prompt or the tool call.
+
 ### "Module 'vec0' not found" when inspecting the DB with `sqlite3`
 
 The `memories_vec` table uses the sqlite-vec extension. Plain `sqlite3` without the extension loaded can't query it. The `memories` table (the one you actually care about) is a regular SQLite table and queryable without the extension. Or run queries inside the container where the extension is already loaded.
 
 ### UserPromptSubmit hook triggers on messages that aren't really corrections
 
-The regex is deliberately conservative — a false positive costs one cheap `memory_search`. If you want to tighten it, edit the regex in `~/.claude/hooks/user-prompt-correction.sh`. Suggested stricter patterns: require an exclamation, require the correction signal at the start of the message, or require multi-word signals only.
+The regex is deliberately conservative — a false positive costs one cheap `memory_search`. If you want to tighten it, edit `SIGNALS` in `~/.claude/hooks/user-prompt-correction.js`. Suggested stricter patterns: require an exclamation, require the correction signal at the start of the message, or require multi-word signals only.
 
 ### Container name conflict after recreate
 

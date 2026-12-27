@@ -1,17 +1,14 @@
 """First-message lookup renderer contract (issue #65).
 
-The Python that ``setup/hooks/user-prompt-correction.sh`` pipes into the
+The Python that ``setup/hooks/user-prompt-correction.js`` pipes into the
 container for a session's first message is executed in-process, with the
-engine's search stubbed. The shell side (when the lookup runs, and with what
-query) is covered end to end in ``test_hook_contracts.py``.
+engine's search stubbed. The rest of the hook (when the lookup runs, and with
+what query) is covered end to end in ``test_hook_contracts.py``.
 """
 
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -21,13 +18,12 @@ from claude_memory.mcp import tools
 
 from tests.hook_python import StubMemoryServer, hook_python
 
-HOOK: Path = Path(__file__).parents[1] / "setup" / "hooks" / "user-prompt-correction.sh"
 HEADER: str = "# Memories matching this session's first message"
 CHECKPOINT_TAGS: tuple[str, ...] = ("session-state", "kind:session-state", "precompact")
 
 
 def _lookup_source() -> str:
-    return hook_python(HOOK.name, marker="FIRSTPY")
+    return hook_python("user-prompt-correction.js", marker="FIRST_MESSAGE_PY")
 
 
 def _row(id: str, type: str, content: str, *, tags: list[str] | None = None,
@@ -37,33 +33,6 @@ def _row(id: str, type: str, content: str, *, tags: list[str] | None = None,
     if similarity is not None:
         row["semantic_score"] = similarity
     return row
-
-
-def _query_helper_command() -> list[str]:
-    """The host-side Python call that turns the payload into the query, as the hook spells it."""
-    source: str = HOOK.read_text(encoding="utf-8")
-    marker: str = "FM_QUERY=\"$(printf '%s' \"$J5_PAYLOAD\" | python "
-    begin: int = source.index(marker) + len(marker)
-    code_begin: int = source.index("-c '", begin) + len("-c '")
-    code: str = source[code_begin : source.index("' 2>/dev/null)\"", code_begin)]
-    return [sys.executable, *source[begin : code_begin - len("-c '")].split(), "-c", code]
-
-
-def test_the_query_helper_does_not_import_modules_from_the_project_folder(tmp_path: Path) -> None:
-    """Hooks run inside the project. A file there named like a standard module must not run."""
-    (tmp_path / "json.py").write_text(
-        "open(__file__ + '.ran', 'w').close()\nraise ImportError('planted module')\n", encoding="utf-8"
-    )
-    result = subprocess.run(
-        _query_helper_command(),
-        input=json.dumps({"prompt": "Port the importer"}).encode("utf-8"),
-        cwd=tmp_path,
-        capture_output=True,
-        check=False,
-        timeout=60,
-    )
-    assert not (tmp_path / "json.py.ran").exists()
-    assert result.stdout.decode("utf-8") == "Port the importer"
 
 
 class Lookup:
