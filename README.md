@@ -163,6 +163,11 @@ set this for you.)
 run them without a permission prompt. The other tools change the corpus and do not
 carry it. `tests/test_tool_annotations.py` pins this split.
 
+A memory that `memory_search` or `memory_recall` returns counts as used: its `access_count`
+goes up and its `last_accessed` becomes now, and both raise its rank. Pass
+`record_access: false` for a read nobody chose to make. The session-start and pre-compaction
+hooks do, so a memory is not ranked higher only because a hook listed it.
+
 ### Memory Types
 
 | Type | Purpose |
