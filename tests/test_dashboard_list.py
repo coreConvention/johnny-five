@@ -330,10 +330,19 @@ class TestErrorClassification:
 
 class TestAppSeparation:
     def test_app_has_dashboard_and_api_routes(self) -> None:
-        paths = {getattr(r, "path", None) for r in create_app().routes}
-        assert "/" in paths
-        assert "/api/v1/memories" in paths
-        assert "/api/v1/stats" in paths
+        """Reads the published API description, not FastAPI's own route list.
+
+        Newer FastAPI versions keep an included router as one entry without a path
+        in ``app.routes``, so the API paths no longer show up there (issue #20).
+        The two API routes read the database, so they are looked up here and not
+        called (see the module docstring). "/" is left out of the description on
+        purpose, so it is requested instead.
+        """
+        app = create_app()
+        assert TestClient(app).get("/").status_code == 200
+        api_paths = app.openapi()["paths"]
+        assert "/api/v1/memories" in api_paths
+        assert "/api/v1/stats" in api_paths
 
     async def test_mcp_tool_surface_unchanged(self) -> None:
         names = [t.name for t in await server.list_tools()]
