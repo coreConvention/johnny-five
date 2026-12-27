@@ -341,8 +341,8 @@ class TestAppSeparation:
         app = create_app()
         assert TestClient(app).get("/").status_code == 200
         api_paths = app.openapi()["paths"]
-        assert "/api/v1/memories" in api_paths
-        assert "/api/v1/stats" in api_paths
+        assert "get" in api_paths["/api/v1/memories"]  # POST shares this path
+        assert "get" in api_paths["/api/v1/stats"]
 
     async def test_mcp_tool_surface_unchanged(self) -> None:
         names = [t.name for t in await server.list_tools()]
