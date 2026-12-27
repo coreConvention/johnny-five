@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -105,6 +106,32 @@ def test_reset_clears_both_values_on_every_memory(db: Path) -> None:
     for row in after.values():
         assert row["access_count"] == 0
         assert row["last_accessed"] == row["created_at"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no mode bits")
+def test_only_the_owner_can_read_the_copy(db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The copy holds every memory's text, so it must not be easier to read than the database (issue #85)."""
+    db.chmod(0o600)
+    before = _table(db)
+    modes: list[int] = []
+    save = access_reset._save_copy
+
+    def note_the_mode(db_path: Path, copy: Path) -> None:
+        modes.append(stat.S_IMODE(copy.stat().st_mode))  # still empty here
+        save(db_path, copy)
+        modes.append(stat.S_IMODE(copy.stat().st_mode))
+
+    monkeypatch.setattr(access_reset, "_save_copy", note_the_mode)
+    umask = os.umask(0)  # the most open default there is: a new file gets 666
+    try:
+        assert _run(db, "--apply") == 0
+    finally:
+        os.umask(umask)
+
+    assert [oct(mode) for mode in modes] == ["0o600", "0o600"]
+    [copy] = _copies(db)
+    assert _run(db, "--restore", str(copy), "--apply") == 0
+    assert _table(db) == before
 
 
 def test_reset_changes_nothing_else(db: Path) -> None:
