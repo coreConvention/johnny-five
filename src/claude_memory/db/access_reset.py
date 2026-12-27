@@ -105,7 +105,9 @@ def reset(db_path: Path, *, apply: bool) -> None:
         print(f"[access-reset] {affected} of {_count(conn)} memories have a read count or a read date to clear.")
         if affected and apply:
             copy: Path = _copy_path(db_path)
-            copy.touch(exist_ok=False)
+            # Owner-only before any text is in it (issue #85). SQLite gives the
+            # -journal and -wal files it makes beside a database that one's mode.
+            copy.touch(mode=0o600, exist_ok=False)
             try:
                 _save_copy(db_path, copy)
                 with closing(_open(copy, write=False)) as saved:
