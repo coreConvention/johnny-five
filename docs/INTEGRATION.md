@@ -480,7 +480,7 @@ Johnny-five is actively developed. When a new release lands:
 
 1. **Back up the DB first** (always):
    ```bash
-   mkdir -p ~/johnny-five-backups
+   mkdir -p ~/johnny-five-backups && chmod 700 ~/johnny-five-backups   # for you only
    docker exec -i johnny-five python -c "
    import sqlite3
    src = sqlite3.connect('/data/memory.db')

@@ -2,7 +2,7 @@
 
 Operations runbook for backing up and restoring johnny-five memories. Three modes, ordered by recommended use:
 
-1. **Volume snapshot** — fastest, captures everything (DB + WAL state).
+1. **Volume snapshot** — fastest, captures everything (the DB and the files beside it).
 2. **Export / import** — portable across schema versions, machine-readable.
 3. **Scheduled** — automate either of the above with cron / Task Scheduler / launchd.
 
@@ -12,7 +12,7 @@ A **disaster recovery** section at the end covers "I lost the volume" recovery f
 
 ## Mode 1: Volume snapshot (recommended)
 
-The Docker named volume `johnny-five-data` contains everything: the SQLite DB, the WAL journal, sqlite-vec extension state. A `tar` of the volume is a complete, restorable backup.
+The Docker named volume `johnny-five-data` contains everything: the SQLite DB and the files beside it. The script saves all of it in one `tar.gz`.
 
 ### Create a snapshot
 
@@ -23,17 +23,18 @@ The Docker named volume `johnny-five-data` contains everything: the SQLite DB, t
 ./setup/scripts/backup-volume.sh /custom/path      # writes to /custom/path
 ```
 
-What it does (under the hood):
+While the server runs, its container writes the archive (`setup/scripts/volume-snapshot.py`). SQLite's own backup makes the copy of the database, so it is safe to run while Claude Code is connected. When the server is stopped, the script runs `tar` in a small container instead. Do not run `tar` or `cp` on the volume yourself while the server runs: a write in between can damage the copy, and you only see that at the restore.
+
+Snapshots from before this rule (issue #88) can be damaged. To test one:
 
 ```bash
-docker run --rm \
-  -v johnny-five-data:/data:ro \
-  -v "$(pwd)":/backup \
-  alpine \
-  tar czf "/backup/j5-volume-$(date +%Y%m%d-%H%M%S).tar.gz" -C /data .
+folder="$(mktemp -d)"
+tar xzf j5-backups/j5-volume-20260428-103045.tar.gz -C "$folder"
+(cd "$folder" && python -c "import sqlite3; print(sqlite3.connect('memory.db').execute('PRAGMA integrity_check').fetchone()[0])")   # ok
+rm -r "$folder"
 ```
 
-The `:ro` mount means the script never writes to the live data — safe to run while Claude Code is connected.
+A snapshot holds the text of every memory, so on Linux and macOS only the account that runs the script can read it. On Windows it gets the permissions of its folder. On Linux, snapshots from before this rule usually belong to root, and every account can read them; take those over with `sudo chown "$USER" j5-backups/*.tar.gz && chmod 600 j5-backups/*.tar.gz`.
 
 ### Restore from snapshot
 
@@ -45,10 +46,11 @@ The `:ro` mount means the script never writes to the live data — safe to run w
 
 What it does:
 
-1. Stops the johnny-five container if running.
-2. Wipes the existing volume contents.
-3. Extracts the tarball into the volume.
-4. Starts the container.
+1. Reads the whole snapshot once. If that fails, it stops and changes nothing.
+2. Stops the johnny-five container if running.
+3. Wipes the existing volume contents.
+4. Extracts the tarball into the volume.
+5. Starts the container again if it was running.
 
 The script asks for confirmation before wiping — pass `-y` to skip the prompt for unattended use.
 
@@ -60,7 +62,7 @@ The script asks for confirmation before wiping — pass `-y` to skip the prompt 
 | Size | ~1KB per memory + WAL overhead. 1000 memories ≈ 1MB |
 | Portability | Same OS family; tar.gz is universal but volume contents are SQLite-specific |
 | Schema-version safe? | Yes — restored byte-for-byte |
-| Live-safe? | Yes (read-only mount) |
+| Live-safe? | Yes (SQLite's own backup) |
 | Best for | Routine backups, before image upgrades, pre-experiment safety nets |
 
 ---
@@ -78,6 +80,8 @@ python setup/scripts/memory-export.py > j5-export-$(date +%Y%m%d).json
 python setup/scripts/memory-export.py --project-dir /path/to/project > project-only.json
 python setup/scripts/memory-export.py --tier hot --tier warm > active-only.json
 ```
+
+Your shell makes these files, with its default permissions. On a computer that others use too, run `umask 077` first, so that only you can read them.
 
 What gets exported (per memory):
 
@@ -142,9 +146,11 @@ Automate Mode 1 (volume snapshot) on a recurring schedule. See `setup/cron/READM
 ### Linux / macOS (cron)
 
 ```cron
-# Weekly Sunday 3am: snapshot, retain last 8 weekly + 12 monthly
-0 3 * * 0 /path/to/johnny-five/setup/scripts/backup-volume.sh ~/j5-backups/weekly && /path/to/johnny-five/setup/scripts/rotate-backups.sh ~/j5-backups
+# Weekly Sunday 3am
+0 3 * * 0 /path/to/johnny-five/setup/scripts/backup-volume.sh ~/j5-backups/weekly
 ```
+
+Nothing deletes old snapshots by itself. The cron guide has a short rotation script that you can copy.
 
 ### Windows (Task Scheduler)
 
@@ -171,8 +177,8 @@ If the contents matter (you've been storing secrets — which you shouldn't but 
 
 ```bash
 ./setup/scripts/backup-volume.sh && \
-  gpg --symmetric --cipher-algo AES256 j5-volume-*.tar.gz && \
-  rm j5-volume-*.tar.gz   # remove unencrypted original
+  gpg --symmetric --cipher-algo AES256 j5-backups/j5-volume-*.tar.gz && \
+  rm j5-backups/j5-volume-*.tar.gz   # remove unencrypted original
 ```
 
 Restore: `gpg --decrypt < file.tar.gz.gpg > file.tar.gz` then run `restore-volume.sh`.

@@ -9,12 +9,16 @@
 #   ./restore-volume.sh -y /path/to/snapshot.tar.gz   # skip confirmation
 #
 # Process:
-#   1. Stop the johnny-five container if running
-#   2. Wipe existing volume contents
-#   3. Extract the tarball into the volume
-#   4. Restart the container
+#   1. Read the whole tarball once; stop here if that fails
+#   2. Stop the johnny-five container if running
+#   3. Wipe existing volume contents
+#   4. Extract the tarball into the volume
+#   5. Restart the container
 
 set -euo pipefail
+
+# Git Bash would hand docker a Windows path instead of the container's /data.
+export MSYS_NO_PATHCONV=1
 
 YES=0
 if [ "${1:-}" = "-y" ]; then
@@ -42,17 +46,7 @@ if [ ! -f "$SNAPSHOT" ]; then
     exit 1
 fi
 
-if ! docker volume inspect "$VOLUME_NAME" >/dev/null 2>&1; then
-    echo "Volume '$VOLUME_NAME' does not exist; creating it."
-    docker volume create "$VOLUME_NAME"
-fi
-
-# Resolve absolute path of snapshot for Docker mount
-SNAPSHOT_ABS="$(cd "$(dirname "$SNAPSHOT")" && pwd)/$(basename "$SNAPSHOT")"
-SNAPSHOT_DIR="$(dirname "$SNAPSHOT_ABS")"
-SNAPSHOT_FILE="$(basename "$SNAPSHOT_ABS")"
-
-echo "About to restore from: $SNAPSHOT_ABS"
+echo "About to restore from: $SNAPSHOT"
 echo "Target volume: $VOLUME_NAME"
 echo "This will WIPE the current contents of '$VOLUME_NAME'."
 echo
@@ -66,8 +60,20 @@ if [ $YES -eq 0 ]; then
     fi
 fi
 
+# After the question, which can wait for a long time.
+if ! docker run --rm -i alpine tar tzf - < "$SNAPSHOT" >/dev/null; then
+    echo "ERROR: cannot read the snapshot, so nothing was changed: $SNAPSHOT" >&2
+    exit 1
+fi
+
+if ! docker volume inspect "$VOLUME_NAME" >/dev/null 2>&1; then
+    echo "Volume '$VOLUME_NAME' does not exist; creating it."
+    docker volume create "$VOLUME_NAME"
+fi
+
 # Stop the container if running
-if docker ps --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
+RUNNING="$(docker ps --format '{{.Names}}')"
+if [[ $'\n'"$RUNNING"$'\n' == *$'\n'"$CONTAINER_NAME"$'\n'* ]]; then
     echo "Stopping container '$CONTAINER_NAME'..."
     docker stop "$CONTAINER_NAME" >/dev/null
     RESTART_AFTER=1
@@ -83,11 +89,10 @@ docker run --rm \
     sh -c 'rm -rf /data/* /data/.[!.]* /data/..?* 2>/dev/null || true'
 
 echo "Extracting snapshot..."
-docker run --rm \
+docker run --rm -i \
     -v "$VOLUME_NAME":/data \
-    -v "$SNAPSHOT_DIR":/backup:ro \
     alpine \
-    tar xzf "/backup/$SNAPSHOT_FILE" -C /data
+    tar xzf - -C /data < "$SNAPSHOT"
 
 if [ $RESTART_AFTER -eq 1 ]; then
     echo "Starting container '$CONTAINER_NAME'..."

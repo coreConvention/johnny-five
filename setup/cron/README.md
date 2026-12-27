@@ -2,7 +2,7 @@
 
 Examples for running [`backup-volume.sh`](../scripts/backup-volume.sh) automatically. Pick the path that matches your platform.
 
-The volume snapshot is small (~1KB per memory) and the script is live-safe (read-only mount), so a daily or weekly schedule is fine for most setups. Most users: weekly local + monthly off-site copy.
+The volume snapshot is small (~1KB per memory) and the script is safe while the server runs, so a daily or weekly schedule is fine for most setups. Most users: weekly local + monthly off-site copy.
 
 ---
 
@@ -14,10 +14,10 @@ Edit your user crontab:
 crontab -e
 ```
 
-Add one of:
+The log goes into the backup folder, so make that first: `mkdir -p -m 700 ~/j5-backups`. Then add one of these. Nothing deletes old snapshots by itself; see [Rotation](#rotation-keep-n-most-recent-delete-older).
 
 ```cron
-# Daily at 03:00 — keeps last 30 days of snapshots
+# Daily at 03:00
 0 3 * * * /path/to/johnny-five/setup/scripts/backup-volume.sh ~/j5-backups/daily >> ~/j5-backups/cron.log 2>&1
 
 # Weekly Sunday 03:00
@@ -164,27 +164,27 @@ If you prefer WSL:
 
 ### PowerShell-native (no bash)
 
-If you don't want to depend on Git Bash or WSL, here's a PowerShell wrapper that calls Docker directly:
+If you don't want to depend on Git Bash or WSL, here's a PowerShell wrapper that calls Docker directly. The server has to be running:
 
 ```powershell
 # C:\Scripts\j5-backup.ps1
 $ErrorActionPreference = 'Stop'
+$script    = 'C:\path\to\johnny-five\setup\scripts\volume-snapshot.py'
 $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $targetDir = "$env:USERPROFILE\j5-backups"
-$filename  = "j5-volume-$timestamp.tar.gz"
+$snapshot  = "$targetDir\j5-volume-$timestamp.tar.gz"
 
 New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
 
-docker run --rm `
-  -v johnny-five-data:/data:ro `
-  -v "${targetDir}:/backup" `
-  alpine `
-  tar czf "/backup/$filename" -C /data .
+# Through cmd, because PowerShell before 7.4 changes the bytes that it redirects.
+# The file gets its name when it is complete.
+cmd /c "docker exec -i johnny-five python - /data < `"$script`" > `"$snapshot.partial`""
 
-if ($LASTEXITCODE -ne 0) { throw "Backup failed" }
+if ($LASTEXITCODE -ne 0) { Remove-Item "$snapshot.partial"; throw "Backup failed" }
+Move-Item "$snapshot.partial" $snapshot
 
-$size = (Get-Item "$targetDir\$filename").Length / 1KB
-Write-Host "Backup written: $targetDir\$filename ($size KB)"
+$size = (Get-Item $snapshot).Length / 1KB
+Write-Host "Backup written: $snapshot ($size KB)"
 ```
 
 Schedule that PowerShell script via Task Scheduler with action:
