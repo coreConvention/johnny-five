@@ -73,7 +73,7 @@ cat ~/.claude/mcp.json 2>/dev/null | grep -q "johnny-five" && echo "MCP_OK" || e
 ### 1e. Global hooks present
 
 ```bash
-for h in session-start-recall.sh memory-context-inject.sh user-prompt-correction.sh precompact-enforce.sh tool-failure-tracker.js memory-discipline-track.js memory-discipline-enforce.js; do
+for h in session-start-recall.sh memory-context-inject.sh memory-context-inject.js user-prompt-correction.sh user-prompt-correction.js precompact-enforce.sh tool-failure-tracker.js memory-discipline-track.js memory-discipline-enforce.js lib/j5-runtime.sh lib/j5-runtime.js lib/j5-server-tool.py; do
   test -f ~/.claude/hooks/$h && echo "HOOK_${h}_OK" || echo "HOOK_${h}_MISSING"
 done
 ```
@@ -181,15 +181,19 @@ If it exists with other servers, parse it as JSON, add only the `johnny-five` ke
 mkdir -p ~/.claude/hooks
 cp setup/hooks/session-start-recall.sh ~/.claude/hooks/
 cp setup/hooks/memory-context-inject.sh ~/.claude/hooks/
+cp setup/hooks/memory-context-inject.js ~/.claude/hooks/
 cp setup/hooks/precompact-enforce.sh ~/.claude/hooks/
 cp setup/hooks/user-prompt-correction.sh ~/.claude/hooks/
+cp setup/hooks/user-prompt-correction.js ~/.claude/hooks/
 cp setup/hooks/tool-failure-tracker.js ~/.claude/hooks/
 cp setup/hooks/memory-discipline-track.js ~/.claude/hooks/
 cp setup/hooks/memory-discipline-enforce.js ~/.claude/hooks/
 mkdir -p ~/.claude/hooks/lib
-cp setup/hooks/lib/j5-runtime.sh setup/hooks/lib/j5-runtime.js ~/.claude/hooks/lib/
+cp setup/hooks/lib/j5-runtime.sh setup/hooks/lib/j5-runtime.js setup/hooks/lib/j5-server-tool.py ~/.claude/hooks/lib/
 chmod +x ~/.claude/hooks/*.sh
 ```
+
+If an installed `memory-context-inject.sh` has trigger patterns someone added to it, move them to `~/.claude/hooks/memory-context-triggers.local.json` before copying over it. The format is under "Your own triggers" in `docs/INTEGRATION.md`. That file is the user's: never overwrite it.
 
 Verify each:
 ```bash
@@ -200,7 +204,10 @@ test -x ~/.claude/hooks/user-prompt-correction.sh && echo OK
 test -f ~/.claude/hooks/tool-failure-tracker.js && echo OK
 test -f ~/.claude/hooks/memory-discipline-track.js && echo OK
 test -f ~/.claude/hooks/memory-discipline-enforce.js && echo OK
+test -f ~/.claude/hooks/memory-context-inject.js && echo OK
+test -f ~/.claude/hooks/user-prompt-correction.js && echo OK
 test -f ~/.claude/hooks/lib/j5-runtime.js && echo OK
+test -f ~/.claude/hooks/lib/j5-server-tool.py && echo OK
 ```
 
 ### 4e. Register hooks in `~/.claude/settings.json` (if `SETTINGS_MISSING`)

@@ -15,16 +15,20 @@ import sys
 from typing import Any
 
 
+# memory-context-triggers.local.json, beside the hooks, is the user's own and is
+# not listed here: installing, verifying and uninstalling all leave it alone.
 J5_HOOK_FILES = (
     "session-start-recall.sh",
     "memory-context-inject.sh",
+    "memory-context-inject.js",
     "user-prompt-correction.sh",
+    "user-prompt-correction.js",
     "precompact-enforce.sh",
     "tool-failure-tracker.js",
     "memory-discipline-track.js",
     "memory-discipline-enforce.js",
 )
-J5_RUNTIME_FILES = ("j5-runtime.sh", "j5-runtime.js")
+J5_RUNTIME_FILES = ("j5-runtime.sh", "j5-runtime.js", "j5-server-tool.py")
 BEGIN_MARKER = "<!-- BEGIN johnny-five-codex -->"
 END_MARKER = "<!-- END johnny-five-codex -->"
 CANONICAL_WINDOWS_SOURCE = Path(r"Z:\Personal\johnny-five")

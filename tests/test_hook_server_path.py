@@ -115,29 +115,29 @@ def contacted(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 # One row per hook block that looks memories up with a plain tool call. The
 # session-start block also reads the database directly and is covered in
 # test_session_start_render.py.
-LOOKUPS: list[tuple[str, dict[str, str], str, dict[str, Any]]] = [
+LOOKUPS: list[tuple[tuple[str, str], dict[str, str], str, dict[str, Any]]] = [
     (
-        "user-prompt-correction.sh",
+        ("user-prompt-correction.js", "CORRECTION_PY"),
         {"NB_CWD": "Z:/proj/app", "NB_QUERY": "actually that is wrong"},
         "memory_search",
         {"query": "actually that is wrong", "project_dir": "Z:/proj/app", "top_k": 3, "token_budget": 600},
     ),
     (
-        "memory-context-inject.sh",
+        ("memory-context-inject.js", "SEARCH_PY"),
         {"NB_CWD": "Z:/proj/app", "NB_QUERY": "docker container lifecycle", "NB_KEY": "bash:docker"},
         "memory_search",
         {"query": "docker container lifecycle", "project_dir": "Z:/proj/app", "top_k": 2, "token_budget": 400},
     ),
 ]
-LOOKUP_IDS: list[str] = [row[0] for row in LOOKUPS]
+LOOKUP_IDS: list[str] = [row[0][0] for row in LOOKUPS]
 
 
 @pytest.mark.parametrize(("hook", "env", "tool", "arguments"), LOOKUPS, ids=LOOKUP_IDS)
 def test_a_lookup_asks_the_running_server(
-    hook: str, env: dict[str, str], tool: str, arguments: dict[str, Any],
+    hook: tuple[str, str], env: dict[str, str], tool: str, arguments: dict[str, Any],
     server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
 ) -> None:
-    out: str = _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
+    out: str = _run(hook_python(*hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
 
     assert server.calls == [{"name": tool, "arguments": arguments}]
     assert in_process.calls == []  # the model-loading path was not taken
@@ -146,11 +146,11 @@ def test_a_lookup_asks_the_running_server(
 
 @pytest.mark.parametrize(("hook", "env", "tool", "arguments"), LOOKUPS, ids=LOOKUP_IDS)
 def test_a_lookup_prints_the_same_by_either_path(
-    hook: str, env: dict[str, str], tool: str, arguments: dict[str, Any],
+    hook: tuple[str, str], env: dict[str, str], tool: str, arguments: dict[str, Any],
     server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
 ) -> None:
-    through_server: str = _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
-    in_this_process: str = _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": "disabled-in-tests"})
+    through_server: str = _run(hook_python(*hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
+    in_this_process: str = _run(hook_python(*hook), monkeypatch, capsys, env | {"J5_SERVER_URL": "disabled-in-tests"})
 
     assert through_server == in_this_process != ""
     assert in_process.calls == [(tool, arguments)]
@@ -159,13 +159,13 @@ def test_a_lookup_prints_the_same_by_either_path(
 @pytest.mark.parametrize("score", [1e12, 10**15, float("inf")], ids=["large-float", "large-integer", "infinity"])
 @pytest.mark.parametrize(("hook", "env", "tool", "arguments"), LOOKUPS, ids=LOOKUP_IDS)
 def test_any_score_a_hook_can_print_is_taken_from_the_server(
-    score: float, hook: str, env: dict[str, str], tool: str, arguments: dict[str, Any],
+    score: float, hook: tuple[str, str], env: dict[str, str], tool: str, arguments: dict[str, Any],
     server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
 ) -> None:
     """Scoring weights have no upper limit, so neither has a score. Only one that cannot be formatted is turned away."""
     server.results[tool] = {"results": [ROW | {"score": score}]}
 
-    out: str = _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
+    out: str = _run(hook_python(*hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
 
     assert in_process.calls == []  # a second lookup would also count the rows as read twice
     assert "FOUNDROW" in _context(out)
@@ -174,13 +174,13 @@ def test_any_score_a_hook_can_print_is_taken_from_the_server(
 @pytest.mark.parametrize(("hook", "env", "tool", "arguments"), LOOKUPS, ids=LOOKUP_IDS)
 @pytest.mark.parametrize("mode", ["http-500", "garbage", "tool-error", "null", "empty", "list"])
 def test_an_answer_that_is_not_a_result_falls_back_to_the_in_process_tool(
-    mode: str, hook: str, env: dict[str, str], tool: str, arguments: dict[str, Any],
+    mode: str, hook: tuple[str, str], env: dict[str, str], tool: str, arguments: dict[str, Any],
     server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
 ) -> None:
     """A hook must not go silent, or report nothing found, because the server answered badly."""
     server.mode = mode
 
-    out: str = _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
+    out: str = _run(hook_python(*hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
 
     assert len(server.calls) == 1
     assert in_process.calls == [(tool, arguments)]
@@ -203,13 +203,13 @@ def test_an_answer_that_is_not_a_result_falls_back_to_the_in_process_tool(
         "score-null", "lexical-score-null", "semantic-score-null", "tag-not-text", "score-too-large-to-print"])
 @pytest.mark.parametrize(("hook", "env", "tool", "arguments"), LOOKUPS, ids=LOOKUP_IDS)
 def test_rows_that_are_not_memory_rows_fall_back_to_the_in_process_tool(
-    answer: dict[str, Any], hook: str, env: dict[str, str], tool: str, arguments: dict[str, Any],
+    answer: dict[str, Any], hook: tuple[str, str], env: dict[str, str], tool: str, arguments: dict[str, Any],
     server: StubMemoryServer, in_process: InProcessTools, monkeypatch: pytest.MonkeyPatch, capsys: Any,
 ) -> None:
     """Anything a hook would trip over while printing must be turned away before it gets there."""
     server.results[tool] = answer
 
-    out: str = _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
+    out: str = _run(hook_python(*hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
 
     assert in_process.calls == [(tool, arguments)]
     assert "FOUNDROW" in _context(out)
@@ -220,7 +220,7 @@ def test_a_server_that_is_not_there_falls_back_to_the_in_process_tool(
 ) -> None:
     hook, env, tool, arguments = LOOKUPS[0]
 
-    out: str = _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": f"http://127.0.0.1:{_closed_port()}/mcp"})
+    out: str = _run(hook_python(*hook), monkeypatch, capsys, env | {"J5_SERVER_URL": f"http://127.0.0.1:{_closed_port()}/mcp"})
 
     assert in_process.calls == [(tool, arguments)]
     assert "FOUNDROW" in _context(out)
@@ -232,7 +232,7 @@ def test_the_server_answering_as_plain_json_is_understood(
     hook, env, _, _ = LOOKUPS[0]
     server.mode = "json"
 
-    out: str = _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
+    out: str = _run(hook_python(*hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
 
     assert in_process.calls == []
     assert "FOUNDROW" in _context(out)
@@ -245,7 +245,7 @@ def test_only_a_loopback_address_is_ever_asked(
     """Memory text must not leave the machine through a hook, whatever the variable says."""
     hook, env, tool, arguments = LOOKUPS[0]
 
-    _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": address})
+    _run(hook_python(*hook), monkeypatch, capsys, env | {"J5_SERVER_URL": address})
 
     assert contacted == []
     assert in_process.calls == [(tool, arguments)]
@@ -258,7 +258,7 @@ def test_a_redirect_to_another_machine_is_not_followed(
     hook, env, tool, arguments = LOOKUPS[0]
     server.mode = "redirect"
 
-    out: str = _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
+    out: str = _run(hook_python(*hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
 
     assert contacted == ["127.0.0.1"]
     assert len(server.calls) == 1
@@ -277,7 +277,7 @@ def test_an_answer_that_never_finishes_is_given_up_on(
     server.drip_seconds = 3.0
 
     started: float = time.monotonic()
-    out: str = _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url, "J5_SERVER_TIMEOUT": "0.5"})
+    out: str = _run(hook_python(*hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url, "J5_SERVER_TIMEOUT": "0.5"})
 
     assert time.monotonic() - started < 2.0
     assert in_process.calls == [(tool, arguments)]
@@ -289,7 +289,7 @@ def test_the_request_is_a_single_tools_call_post(
 ) -> None:
     hook, env, _, _ = LOOKUPS[0]
 
-    _run(hook_python(hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
+    _run(hook_python(*hook), monkeypatch, capsys, env | {"J5_SERVER_URL": server.url})
 
     [request] = server.requests
     assert request["path"] == "/mcp"
