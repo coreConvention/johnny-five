@@ -5,9 +5,8 @@ the final ranked output.  It:
 
 1. **Merges** candidates from three heterogeneous sources into a unified
    :class:`RetrievalCandidate` list, deduplicating by memory id.
-2. **Reranks** candidates using the multi-signal scorer, applying tier-aware
-   semantic-similarity thresholds so that colder memories must be highly
-   relevant to surface.
+2. **Reranks** candidates using the multi-signal scorer. A cold memory must
+   also be a near-exact match to surface, and an archived one never does.
 """
 
 from __future__ import annotations
@@ -32,9 +31,13 @@ if TYPE_CHECKING:
 # in each tier to be considered as a candidate.
 # ---------------------------------------------------------------------------
 
+# Warm has no bar (issue #81). It was 0.75, but real matches average 0.47 and a
+# full-text match without a vector hit counts as 0, so a memory that went warm
+# could no longer be found. Being old and little read already ranks it lower,
+# through the recency and frequency signals.
 _DEFAULT_TIER_THRESHOLDS: dict[str, float] = {
-    "hot": 0.0,   # hot memories are always considered
-    "warm": 0.75,
+    "hot": 0.0,
+    "warm": 0.0,
     "cold": 0.90,
 }
 
@@ -264,12 +267,11 @@ def rerank(
 ) -> list[ScoredCandidate]:
     """Score, filter, and rank retrieval candidates.
 
-    Applies **tier-aware filtering** so that memories in colder tiers must
-    exceed a higher semantic-similarity bar:
+    Applies **tier-aware filtering**:
 
-    - ``hot``: no threshold — always considered.
-    - ``warm``: semantic similarity must exceed 0.75.
-    - ``cold``: semantic similarity must exceed 0.90.
+    - ``hot`` and ``warm``: no threshold — always considered.
+    - ``cold``: semantic similarity must be at least 0.90.
+    - ``archived``: never returned, not even with ``always_load``.
     - ``always_load``: bypasses all thresholds unconditionally.
 
     Thresholds are customisable via *tier_thresholds*.

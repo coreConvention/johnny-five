@@ -61,6 +61,17 @@ app = Server("claude-memory")
 # purpose. Never set it on a tool that changes the corpus.
 _READ_ONLY = ToolAnnotations(readOnlyHint=True)
 
+# Shared by the two tools that return ranked memories (issue #61).
+_RECORD_ACCESS_SCHEMA: dict = {
+    "type": "boolean",
+    "default": True,
+    "description": (
+        "Whether the returned memories count as used, which raises their rank "
+        "and keeps them from ageing. Leave it out for a search you chose to "
+        "make. False is for automatic listings, such as session-start hooks."
+    ),
+}
+
 
 @app.list_tools()
 async def list_tools() -> list[Tool]:
@@ -171,6 +182,7 @@ async def list_tools() -> list[Tool]:
                             "scope:cross-project. Set False for cross-project diagnostic queries."
                         ),
                     },
+                    "record_access": _RECORD_ACCESS_SCHEMA,
                 },
                 "required": ["query"],
             },
@@ -201,7 +213,8 @@ async def list_tools() -> list[Tool]:
                     "top_k": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 100,
+                        # The session-start hook asks for 160 (issue #79).
+                        "maximum": 200,
                         "description": "Maximum number of results to return (default from settings)",
                     },
                     "token_budget": {
@@ -212,6 +225,7 @@ async def list_tools() -> list[Tool]:
                             "Top-1 result is always returned even if it alone exceeds the budget."
                         ),
                     },
+                    "record_access": _RECORD_ACCESS_SCHEMA,
                 },
                 "required": [],
             },
@@ -350,8 +364,12 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="memory_aging",
             description=(
-                "Run an aging cycle: apply importance decay to stale memories "
-                "and re-evaluate tier placement (hot/warm/cold/archived)."
+                "Not routine maintenance: call it only when the user asks for "
+                "an aging cycle. One call lowers the importance of every "
+                "memory unread for 24 hours, on every call again, and "
+                "re-evaluates every tier (hot/warm/cold/archived). It skips "
+                "memories tagged forever-keep. It can archive old memories with "
+                "a low importance, and search no longer finds those. There is no undo."
             ),
             inputSchema={
                 "type": "object",

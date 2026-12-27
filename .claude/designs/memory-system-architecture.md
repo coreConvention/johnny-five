@@ -187,7 +187,7 @@ WHERE id IN (returned_ids)
 | Tier | Retrieval behavior |
 |------|--------------------|
 | **hot** | Always in candidate pool |
-| **warm** | Only if semantic_similarity > 0.75 |
+| **warm** | Always considered (until #81: only if semantic_similarity > 0.75) |
 | **cold** | Only if semantic_similarity > 0.90 |
 | **archived** | Never auto-retrieved; manual lookup only |
 

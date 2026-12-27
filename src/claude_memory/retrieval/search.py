@@ -464,6 +464,7 @@ def recall_session_memories(
     weights: ScoringWeights = ScoringWeights(),
     top_k: int = 20,
     token_budget: int | None = None,
+    update_access_on_retrieve: bool = True,
 ) -> list[SearchResult]:
     """Session-start recall: load baseline context and relevant memories.
 
@@ -502,6 +503,10 @@ def recall_session_memories(
     top_k:
         Maximum total results to return (always-load memories count toward
         this limit).
+    update_access_on_retrieve:
+        When ``True``, every returned memory counts as used. A caller that
+        lists memories nobody asked for passes ``False``: counting those reads
+        ranked the listed rows higher, so they were listed again (issue #61).
 
     Returns
     -------
@@ -594,7 +599,7 @@ def recall_session_memories(
         results = _truncate_to_token_budget(results, token_budget)
 
     # Update access stats for recalled memories.
-    if results:
+    if update_access_on_retrieve and results:
         _update_access_stats(conn, results)
 
     return results

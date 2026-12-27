@@ -105,12 +105,12 @@ hot  ──→  warm  ──→  cold  ──→  archived
  └─────────┴──────────┘  (re-promoted on access or importance increase)
 ```
 
-This is a granular variant of MemGPT's three-tier model ([Packer et al., 2023, arXiv:2310.08560](https://arxiv.org/abs/2310.08560)). The MemGPT paper described it as "managing context like virtual memory in operating systems" — pages get promoted on access, demoted when cold. J5's extra tier (warm vs cold vs archive) lets the retrieval pipeline apply different similarity thresholds at each level.
+This is a granular variant of MemGPT's three-tier model ([Packer et al., 2023, arXiv:2310.08560](https://arxiv.org/abs/2310.08560)). The MemGPT paper described it as "managing context like virtual memory in operating systems" — pages get promoted on access, demoted when cold. J5's extra tier (warm vs cold vs archive) lets the retrieval pipeline treat them differently: only cold has a similarity threshold, and archived is never searched.
 
 | Tier | Filter | When you'd see it |
 |---|---|---|
 | Hot | No similarity filter | Most recent / most accessed memories. Default for new stores. |
-| Warm | >0.75 cosine similarity required | 30+ days without access. Still searchable but only on tight matches. |
+| Warm | No similarity filter | 30+ days without access. Ranks lower because it is older and less read. |
 | Cold | >0.90 similarity required | 180+ days, low importance. Surfaces only on near-exact queries. |
 | Archived | Excluded from search | Soft-deleted. Recoverable via DB but not by `memory_*` tools. |
 
@@ -118,9 +118,9 @@ The math behind decay traces back to **MemoryBank** ([Zhong et al., 2023, arXiv:
 
 ### When to call maintenance manually
 
-- `memory_aging`: monthly or after a long session. Runs the decay cycle and tier transitions.
+- `memory_aging`: not as routine maintenance. One run cannot be undone, and run daily it archives almost every memory nobody reads within nine months. [#78](https://github.com/coreConvention/johnny-five/issues/78) tracks the fix.
 - `memory_consolidate`: when `memory_stats` shows >30% cold-tier. Clusters cold memories and summarises them, archiving the originals. Reduces noise without losing signal.
-- Both run automatically if `MEMORY_AUTO_CONSOLIDATE_ENABLED=true`.
+- Both run automatically, weekly by default, if `MEMORY_AUTO_CONSOLIDATE_ENABLED=true`. It is off by default.
 
 ---
 

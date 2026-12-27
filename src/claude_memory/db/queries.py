@@ -303,6 +303,9 @@ def search_fts(
     or global (no project_dir). When *recall_scope* is true, the recall-specific
     global-or-canonical-project predicate is applied before the result limit.
 
+    Archived memories are left out before the limit too. The reranker drops
+    them anyway, so one in the pool only takes a live memory's place (#79).
+
     *top_k* of ``None`` omits the ``LIMIT`` clause entirely (unlike
     :func:`search_vec`, FTS5 has no engine-level requirement for one — a
     caller doing its own downstream filtering, e.g. a strict tags[] AND
@@ -324,6 +327,7 @@ def search_fts(
             FROM memories_fts AS fts
             JOIN memories AS m ON m.rowid = fts.rowid
             WHERE memories_fts MATCH ?
+              AND m.tier IS NOT 'archived'
               AND j5_recall_fts_scope_compatible(m.project_dir, ?) = 1
             ORDER BY fts.rank{limit_clause}
             """,  # noqa: S608 — limit_clause is one of two fixed literals above
@@ -337,6 +341,7 @@ def search_fts(
             FROM memories_fts AS fts
             JOIN memories AS m ON m.rowid = fts.rowid
             WHERE memories_fts MATCH ?
+              AND m.tier IS NOT 'archived'
               AND j5_read_scope_compatible(m.project_dir, ?) = 1
             ORDER BY fts.rank{limit_clause}
             """,  # noqa: S608
@@ -349,6 +354,7 @@ def search_fts(
             FROM memories_fts AS fts
             JOIN memories AS m ON m.rowid = fts.rowid
             WHERE memories_fts MATCH ?
+              AND m.tier IS NOT 'archived'
             ORDER BY fts.rank{limit_clause}
             """,  # noqa: S608
             (safe_query, *limit_params),
@@ -393,10 +399,13 @@ def search_vec(
     via ``cosine_dist = L2² / 2`` so that downstream consumers get a
     consistent [0, 2] metric.
 
-    Scope (*project_dir* / *recall_scope*) and *required_tags* (exact,
-    case-sensitive membership via ``json_each``, identical to the strict
-    filter in ``retrieval/search.py``) are both applied as an ``id IN (subquery)`` pre-filter against *memories* — NOT a
-    ``JOIN``. vec0's KNN operator requires its ``LIMIT`` (or an explicit
+    Archived memories never match: the reranker and the near-duplicate check
+    drop them anyway, so one in the pool only takes a live memory's place
+    (#79). That, scope (*project_dir* / *recall_scope*) and *required_tags*
+    (exact, case-sensitive membership via ``json_each``, identical to the
+    strict filter in ``retrieval/search.py``) are all applied as an ``id IN
+    (subquery)`` pre-filter against *memories* — NOT a ``JOIN``. vec0's KNN
+    operator requires its ``LIMIT`` (or an explicit
     ``k = ?``) to be visible to its own query planner; introducing a
     ``JOIN`` between ``memories_vec`` and ``memories`` hides that from
     vec0's ``xBestIndex`` and it refuses the query outright — confirmed
@@ -412,11 +421,9 @@ def search_vec(
     within the already-eligible set, so it can stay at the caller's normal
     pool size regardless of whether scope or tags apply — unlike
     :func:`search_fts` / ``get_always_load``, there is no unbounded mode
-    here: vec0 rejects a KNN query with no bound at all, so when neither
-    scope nor tags apply, *top_k* is still the only constraint (matching
-    the original, always-worked shape exactly).
+    here: vec0 rejects a KNN query with no bound at all.
     """
-    predicates: list[str] = []
+    predicates: list[str] = ["tier IS NOT 'archived'"]
     params: list[object] = []
 
     if recall_scope:
@@ -433,33 +440,19 @@ def search_vec(
         predicates.append(tag_sql)
         params.extend(tag_params)
 
-    query_embedding: str = json.dumps(embedding)
-    if predicates:
-        where_clause: str = " AND ".join(predicates)
-        rows = conn.execute(
-            f"""\
-            SELECT id, distance
-            FROM memories_vec
-            WHERE embedding MATCH ?
-              AND id IN (SELECT id FROM memories WHERE {where_clause})
-            ORDER BY distance
-            LIMIT ?
-            """,  # noqa: S608 — where_clause is only ever built from the two
-            # fixed, parametrised fragments above; never from caller-supplied
-            # SQL text.
-            (query_embedding, *params, top_k),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            """\
-            SELECT id, distance
-            FROM memories_vec
-            WHERE embedding MATCH ?
-            ORDER BY distance
-            LIMIT ?
-            """,
-            (query_embedding, top_k),
-        ).fetchall()
+    where_clause: str = " AND ".join(predicates)
+    rows = conn.execute(
+        f"""\
+        SELECT id, distance
+        FROM memories_vec
+        WHERE embedding MATCH ?
+          AND id IN (SELECT id FROM memories WHERE {where_clause})
+        ORDER BY distance
+        LIMIT ?
+        """,  # noqa: S608 — where_clause is only ever built from the fixed,
+        # parametrised fragments above; never from caller-supplied SQL text.
+        (json.dumps(embedding), *params, top_k),
+    ).fetchall()
     return [
         (row["id"], _l2_to_cosine_distance(row["distance"]))
         for row in rows
@@ -870,7 +863,7 @@ def bulk_update_importance(
     conn: sqlite3.Connection,
     decay_rate: float,
 ) -> int:
-    """Apply importance decay to all non-archived memories not accessed today.
+    """Apply importance decay to all non-archived memories unread for 24 hours.
 
     Each qualifying memory's importance is multiplied by *decay_rate* (e.g.
     0.995), clamped to a minimum of 0.1.
@@ -882,17 +875,18 @@ def bulk_update_importance(
 
     Returns the number of rows affected.
     """
-    today: str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    # Elapsed time, not calendar dates: comparing dates made a memory read at
+    # 23:50 UTC eligible ten minutes later (issue #34).
     cursor: sqlite3.Cursor = conn.execute(
         """\
         UPDATE memories
         SET importance = MAX(0.1, importance * ?),
             updated_at = ?
         WHERE tier != 'archived'
-          AND date(last_accessed) < ?
+          AND julianday('now') - julianday(last_accessed) >= 1
           AND (tags IS NULL OR tags NOT LIKE '%"forever-keep"%')
         """,
-        (decay_rate, _now_iso(), today),
+        (decay_rate, _now_iso()),
     )
     return cursor.rowcount
 

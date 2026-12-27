@@ -153,28 +153,21 @@ class TestRerankTierFiltering:
         assert len(scored) == 1
         assert scored[0].memory_id == "hot1"
 
-    def test_warm_memory_below_threshold_filtered(self) -> None:
-        """Warm memories with semantic similarity < 0.75 should be filtered out."""
-        # vec_distance=0.5 → similarity=0.5, which is below warm threshold of 0.75
-        candidate = RetrievalCandidate(memory_id="warm1", vec_distance=0.5)
+    @pytest.mark.parametrize("vec_distance", [0.2, 0.5, 0.95, None], ids=["close", "usual", "far", "keywords-only"])
+    def test_warm_memory_is_found_like_a_hot_one(self, vec_distance: float | None) -> None:
+        """No similarity bar for warm (issue #81).
+
+        It used to be 0.75, which real matches almost never reach, and a
+        candidate from full-text search alone counts as 0. A memory that went
+        warm was then no longer found, and nothing said so.
+        """
+        candidate = RetrievalCandidate(memory_id="warm1", vec_distance=vec_distance, fts_rank=-1.0)
         records: dict[str, MemoryRecord] = {
             "warm1": _make_memory_record("warm1", tier="warm"),
         }
 
         scored: list[ScoredCandidate] = rerank([candidate], records)
-        assert len(scored) == 0
-
-    def test_warm_memory_above_threshold_passes(self) -> None:
-        """Warm memories with semantic similarity >= 0.75 should pass."""
-        # vec_distance=0.2 → similarity=0.8, above warm threshold of 0.75
-        candidate = RetrievalCandidate(memory_id="warm2", vec_distance=0.2)
-        records: dict[str, MemoryRecord] = {
-            "warm2": _make_memory_record("warm2", tier="warm"),
-        }
-
-        scored: list[ScoredCandidate] = rerank([candidate], records)
-        assert len(scored) == 1
-        assert scored[0].memory_id == "warm2"
+        assert [s.memory_id for s in scored] == ["warm1"]
 
     def test_cold_memory_needs_high_similarity(self) -> None:
         """Cold memories need semantic similarity >= 0.90 to pass."""
@@ -197,14 +190,14 @@ class TestRerankTierFiltering:
 
     def test_always_load_bypasses_thresholds(self) -> None:
         """Always-load candidates bypass tier thresholds entirely."""
-        # Warm memory with low similarity, but flagged as always_load.
+        # Cold memory with low similarity, but flagged as always_load.
         candidate = RetrievalCandidate(
             memory_id="bypass1",
             vec_distance=0.9,  # similarity=0.1, very low
             is_always_load=True,
         )
         records: dict[str, MemoryRecord] = {
-            "bypass1": _make_memory_record("bypass1", tier="warm"),
+            "bypass1": _make_memory_record("bypass1", tier="cold"),
         }
 
         scored: list[ScoredCandidate] = rerank([candidate], records)
@@ -215,14 +208,13 @@ class TestRerankTierFiltering:
         """Custom thresholds should override the defaults."""
         candidate = RetrievalCandidate(memory_id="custom1", vec_distance=0.4)
         records: dict[str, MemoryRecord] = {
-            "custom1": _make_memory_record("custom1", tier="warm"),
+            "custom1": _make_memory_record("custom1", tier="cold"),
         }
 
-        # Default warm threshold is 0.75. Similarity=0.6 would be filtered.
-        # But with a custom threshold of 0.5, it should pass.
+        # Similarity is 0.6: below the default bar for cold, above this one.
+        assert rerank([candidate], records) == []
         scored: list[ScoredCandidate] = rerank(
-            [candidate], records,
-            tier_thresholds={"hot": 0.0, "warm": 0.5, "cold": 0.9},
+            [candidate], records, tier_thresholds={"cold": 0.5},
         )
         assert len(scored) == 1
 

@@ -245,6 +245,30 @@ You need a backup. This is the case the volume snapshot was made for.
 
 ---
 
+## Resetting the read counts (once)
+
+Hooks used to count every memory they listed as used, so in an older database `access_count` and `last_accessed` mostly say what was listed. One command clears them: the count becomes 0 and `last_accessed` becomes `created_at`. Nothing else changes.
+
+First update the container and the hooks, or the old hooks fill the counts up again. Then:
+
+```bash
+docker exec johnny-five python -m claude_memory.db.access_reset            # shows what would change
+docker exec johnny-five python -m claude_memory.db.access_reset --apply    # saves a copy, then resets
+```
+
+`--apply` saves a complete copy of the database beside it, `/data/memory.db.before-access-reset-<UTC time>`, and prints the command that puts both values back from that copy:
+
+```bash
+MSYS_NO_PATHCONV=1 docker exec johnny-five python -m claude_memory.db.access_reset \
+  --restore /data/memory.db.before-access-reset-<UTC time> --apply
+```
+
+A restore returns the two values exactly and drops the reads counted since. Memories stored after the reset are left alone. `MSYS_NO_PATHCONV=1` is only for Git Bash, which would rewrite the path.
+
+**Do not run `memory_aging` after a reset** ([#78](https://github.com/coreConvention/johnny-five/issues/78)). With every count at 0, one run lowers nearly every rating and takes every memory out of `hot`, except those tagged `forever-keep`. It can archive old ones with a low rating, which search then no longer finds, and each further run brings the rest closer to that. The restore above does not undo any of it: it puts read counts back, not tiers or ratings.
+
+---
+
 ## Verification after any restore
 
 Always verify a restore worked before assuming the data is back:

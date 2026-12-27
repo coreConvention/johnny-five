@@ -285,6 +285,7 @@ async def tool_memory_search(
     summary_only: bool = False,
     tags: list[str] | None = None,
     enforce_project_scope: bool = True,
+    record_access: bool = True,
 ) -> dict:
     """Search memories using hybrid multi-signal retrieval.
 
@@ -319,6 +320,12 @@ async def tool_memory_search(
         by another explicit ``project_dir`` are excluded. For legacy unscoped
         records, a ``project:<other>`` tag is excluded unless the record carries
         ``scope:cross-project``.
+    record_access:
+        ``True`` (default) counts every returned memory as used: its
+        ``access_count`` goes up and ``last_accessed`` becomes now, which
+        raises its rank and keeps it from ageing. Pass ``False`` for a read
+        nobody chose to make, such as a hook that lists memories at every
+        session start (issue #61).
     """
     conn, encoder, settings = _get_deps()
     try:
@@ -335,6 +342,7 @@ async def tool_memory_search(
             token_budget=token_budget,
             tags=tags,
             enforce_project_scope=enforce_project_scope,
+            update_access_on_retrieve=record_access,
         )
         conn.commit()
         serializer = _search_result_to_summary_dict if summary_only else _search_result_to_dict
@@ -350,6 +358,7 @@ async def tool_memory_recall(
     initial_context: str = "",
     top_k: int | None = None,
     token_budget: int | None = None,
+    record_access: bool = True,
 ) -> dict:
     """Session-start recall of relevant memories.
 
@@ -373,6 +382,12 @@ async def tool_memory_recall(
         Optional cap on cumulative token cost of returned ``content``.
         Recommended default for session-start hook injection: 1500.
         Top-1 result is always returned even if it alone exceeds the budget.
+    record_access:
+        ``True`` (default) counts every returned memory as used: its
+        ``access_count`` goes up and ``last_accessed`` becomes now, which
+        raises its rank and keeps it from ageing. Pass ``False`` for a read
+        nobody chose to make, such as a hook that lists memories at every
+        session start (issue #61).
     """
     conn, encoder, settings = _get_deps()
     try:
@@ -387,6 +402,7 @@ async def tool_memory_recall(
             weights=weights,
             top_k=effective_top_k,
             token_budget=token_budget,
+            update_access_on_retrieve=record_access,
         )
         conn.commit()
         return {

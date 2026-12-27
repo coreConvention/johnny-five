@@ -72,7 +72,7 @@ class TestRunImportanceDecay:
     """Importance decay: reduce importance for stale memories."""
 
     def test_decays_old_memories(self, db_conn: sqlite3.Connection) -> None:
-        """Memories last accessed before today should have importance decayed."""
+        """Memories unread for days should have importance decayed."""
         record: MemoryRecord = _make_record("decay-old", importance=8.0, days_ago=5)
         insert_memory(db_conn, record, _dummy_embedding())
 
@@ -132,6 +132,26 @@ class TestRunImportanceDecay:
 
         affected: int = run_importance_decay(db_conn, decay_rate=0.99)
         assert affected == 5
+
+    @pytest.mark.parametrize(
+        ("hours", "decays"), [(0.2, False), (18, False), (23.9, False), (24.1, True), (30, True)],
+    )
+    def test_only_after_24_hours_unread(
+        self, db_conn: sqlite3.Connection, hours: float, decays: bool,
+    ) -> None:
+        """Elapsed time decides. 18 hours can span midnight UTC and still is not a day."""
+        insert_memory(db_conn, _make_record("m1", importance=8.0, days_ago=hours / 24), _dummy_embedding())
+        assert run_importance_decay(db_conn, decay_rate=0.5) == int(decays)
+
+    def test_midnight_does_not_make_a_memory_a_day_old(self, db_conn: sqlite3.Connection) -> None:
+        """The case from issue #34: read just before midnight UTC, aged just after it."""
+        now: datetime = datetime.now(timezone.utc)
+        midnight: datetime = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        days: float = (now - midnight + timedelta(minutes=10)) / timedelta(days=1)
+        if days >= 1:
+            pytest.skip("the last ten minutes of the UTC day: this read is a day old by then")
+        insert_memory(db_conn, _make_record("m1", importance=8.0, days_ago=days), _dummy_embedding())
+        assert run_importance_decay(db_conn, decay_rate=0.5) == 0
 
 
 # ---------------------------------------------------------------------------

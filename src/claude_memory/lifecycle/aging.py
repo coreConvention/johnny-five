@@ -126,9 +126,9 @@ def run_aging_cycle(
 ) -> AgingReport:
     """Run a full aging cycle: importance decay followed by tier updates.
 
-    This is the top-level function that should be called periodically
-    (e.g. once per day via a scheduled task or at the start of a
-    session).
+    Do not schedule it or run it routinely yet. Every call decays again and
+    cannot be undone, and one call a day archives almost every memory nobody
+    reads within nine months (issue #78).
 
     Parameters
     ----------

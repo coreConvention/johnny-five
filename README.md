@@ -156,12 +156,17 @@ set this for you.)
 | `memory_consolidate` | Cluster and summarize cold-tier memories |
 | `memory_stats` | Database statistics by type and tier |
 | `memory_why` | Provenance and lineage of one memory (does not count as a retrieval) |
-| `memory_aging` | Run importance decay and tier re-evaluation cycle |
+| `memory_aging` | Run one importance decay and tier re-evaluation cycle. Not routine maintenance: it cannot be undone, and run daily it archives almost everything nobody reads within nine months ([#78](https://github.com/coreConvention/johnny-five/issues/78)) |
 
 `memory_search`, `memory_recall`, `memory_stats` and `memory_why` advertise the MCP
 `readOnlyHint` annotation, so clients that gate writes (e.g. Claude Code plan mode)
 run them without a permission prompt. The other tools change the corpus and do not
 carry it. `tests/test_tool_annotations.py` pins this split.
+
+A memory that `memory_search` or `memory_recall` returns counts as used: its `access_count`
+goes up and its `last_accessed` becomes now, and both raise its rank. Pass
+`record_access: false` for a read nobody chose to make. The session-start and pre-compaction
+hooks do, so a memory is not ranked higher only because a hook listed it.
 
 ### Memory Types
 
@@ -308,7 +313,7 @@ hot  →  warm  →  cold  →  archived
 ```
 
 - **Hot**: Frequently accessed or recently created. No similarity threshold.
-- **Warm**: Not accessed in 30+ days. Must exceed 0.75 similarity to surface.
+- **Warm**: Not accessed in 30+ days. No similarity threshold; it ranks lower because it is older and less read.
 - **Cold**: Low importance, not accessed in 180+ days. Must exceed 0.90 similarity.
 - **Archived**: Effectively deleted but recoverable. Not returned in searches.
 
