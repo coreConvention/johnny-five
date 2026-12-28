@@ -38,6 +38,12 @@ def _installer(home: Path) -> Any:
     return module.CodexInstaller(home=home, source_root=ROOT)
 
 
+def _committed(name: str, versions_back: int = 0) -> bytes:
+    """A hook as this repository has it committed, or as it was some versions ago."""
+    source = _load_installer_module().deploy_hooks.Source(ROOT)
+    return source._git("cat-file", "blob", source.versions[name][versions_back])
+
+
 def _tree_digest(root: Path) -> str:
     digest = hashlib.sha256()
     for candidate in sorted(path for path in root.rglob("*") if path.is_file()):
@@ -134,17 +140,33 @@ def test_install_upgrades_changed_hook_and_creates_backup(tmp_path: Path) -> Non
     installer.install()
     codex_home = tmp_path / ".codex"
     target = codex_home / "hooks" / "session-start-recall.sh"
-    target.write_text("drifted", encoding="utf-8")
+    older = _committed(target.name, versions_back=2)
+    target.write_bytes(older)
     hooks_json = codex_home / "hooks.json"
     manifest = json.loads(hooks_json.read_text(encoding="utf-8"))
     manifest["unrelated"] = "keep"
     hooks_json.write_text(json.dumps(manifest, indent=4), encoding="utf-8")
 
+    assert installer.verify() == [f"hook drift: {target}: 2 versions behind"]
     installer.install()
 
-    assert target.read_bytes() == (ROOT / "setup" / "hooks" / target.name).read_bytes()
+    assert target.read_bytes() == _committed(target.name)
+    assert [path.read_bytes() for path in target.parent.glob(f"backup-*/{target.name}")] == [older]
     assert json.loads(hooks_json.read_text(encoding="utf-8"))["unrelated"] == "keep"
     assert list(codex_home.glob("hooks.json.bak-*"))
+
+
+def test_install_leaves_a_locally_modified_hook_alone(tmp_path: Path) -> None:
+    installer = _installer(tmp_path)
+    installer.install()
+    target = tmp_path / ".codex" / "hooks" / "session-start-recall.sh"
+    target.write_bytes(_committed(target.name) + b"# mine\n")
+
+    changes = installer.install()
+
+    assert target.read_bytes() == _committed(target.name) + b"# mine\n"
+    assert changes == [f"left alone {target}: locally modified, 1 line differs"]
+    assert installer.verify() == [f"hook drift: {target}: locally modified, 1 line differs"]
 
 
 def test_local_triggers_are_never_touched(tmp_path: Path) -> None:
@@ -174,6 +196,25 @@ def test_malformed_hooks_json_is_refused_without_mutation(tmp_path: Path) -> Non
 
     assert hooks_json.read_text(encoding="utf-8") == "{not-json"
     assert not (codex_home / "hooks").exists()
+
+
+def test_unmerged_hooks_are_not_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _load_installer_module()
+
+    def refuse(source: Any) -> None:
+        raise module.deploy_hooks.DeployError("only main is deployed")
+
+    monkeypatch.setattr(module.deploy_hooks, "require_default_branch", refuse)
+    monkeypatch.setattr(module, "_validate_canonical_source", lambda root: None)
+    monkeypatch.setattr(module, "_validate_container_inventory", lambda: None)
+    monkeypatch.setattr(module.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(module.sys, "argv", ["install-codex.py", "--install"])
+
+    assert module.main() == 2
+    assert "only main is deployed" in capsys.readouterr().err
+    assert not (tmp_path / ".codex").exists()
 
 
 def test_dry_run_reports_changes_without_writing(tmp_path: Path) -> None:

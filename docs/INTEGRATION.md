@@ -63,6 +63,48 @@ Codex runs matching hooks from every active layer concurrently. Install Johnny-F
 
 ---
 
+## Keeping installed hooks current
+
+Hooks run from copies in `~/.claude/hooks/` and `~/.codex/hooks/`. Merging a change to `setup/hooks/` updates neither copy. One script installs, checks and updates them for both clients:
+
+```bash
+python setup/scripts/deploy_hooks.py             # say what is behind, change nothing
+python setup/scripts/deploy_hooks.py --deploy    # update what is behind
+```
+
+For each file it says one of these:
+
+| The report says | What it means | What `--deploy` does |
+|---|---|---|
+| `current` | The same bytes as the commit you have checked out | nothing |
+| `2 versions behind` | The same bytes as an older version in this repository's history | replaces it |
+| `missing` | A hook you have installed loads this file, and it is not there | installs it |
+| `locally modified, 4 lines differ` | No version in this repository's history has these bytes, so somebody edited it | leaves it alone |
+| `not installed` | A hook this profile does not have | leaves it out |
+
+The exit code is 1 when a file is behind or missing, and still is after `--deploy`. It is 0 otherwise, also when files are locally modified, and 2 when the script could not do its work.
+
+- **To replace a locally modified file**, look at the difference, then name the file: `--deploy --profile claude --overwrite memory-context-inject.sh`. If the edit is trigger patterns, move them to [your own trigger file](#your-own-triggers) first.
+- **To install a hook you do not have**, name it: `--deploy --profile claude --add tool-failure-tracker.js`, or `--add all`. The files it loads come with it. A hook runs only when your settings name it, and the script never edits settings.
+- **When a file a hook loads is locally modified**, the hook keeps its old version and the report says what it waits for. The new version might need something the modified file does not have.
+- **You can run it while sessions are open.** Each file is replaced in one step, and the files a hook loads arrive before the hook. What was replaced is kept in `backup-<date and time>` in the hooks folder. Windows does not let a script be replaced while it runs, so the deploy waits up to 15 seconds, then says which file it could not replace. Run it again.
+- **It deploys merged work only**: the committed files of the default branch, whatever `core.autocrlf` did to the working copies. The report works on any branch.
+- It only ever writes the files this repository ships. Your settings, `*.local.json` files and other people's hooks in the same folder stay as they are.
+
+### After every pull
+
+To have this done by itself, run this once in the main checkout, in a POSIX shell or in PowerShell:
+
+```bash
+git config core.hooksPath "$(git rev-parse --show-toplevel)/.githooks"
+```
+
+From then on, a pull or merge on the default branch that changes `setup/hooks/` runs `--deploy` and prints one line, for example `johnny-five hooks: claude 3 updated, 1 locally modified; codex 3 updated`. It cannot fail the pull. On other branches and in other worktrees it does nothing. A pull that rebases your own commits does not start it; run `--deploy` yourself then.
+
+Git uses that folder in place of `.git/hooks`, for this clone only. If you have hooks of your own there, copy `.githooks/post-merge` beside them instead. To switch it off: `git config --unset core.hooksPath`.
+
+---
+
 ## Tier 1 — minimal (prompt-based, advisory)
 
 This is the path the main [README](../README.md) walks through. The short version:
@@ -136,13 +178,9 @@ Repositories whose git directory is not a `.git` folder in the main checkout (ba
 
 ### Installation
 
-1. **Copy the scripts** into your global hooks directory, with the runtime library they load:
+1. **Install the scripts** in your global hooks directory. The runtime library they load comes with them:
    ```bash
-   mkdir -p ~/.claude/hooks/lib
-   cp setup/hooks/precompact-enforce.sh ~/.claude/hooks/
-   cp setup/hooks/session-start-recall.sh ~/.claude/hooks/
-   cp setup/hooks/lib/j5-runtime.sh setup/hooks/lib/j5-runtime.js setup/hooks/lib/j5-server-tool.py ~/.claude/hooks/lib/
-   chmod +x ~/.claude/hooks/*.sh
+   python setup/scripts/deploy_hooks.py --deploy --profile claude --add session-start-recall.sh precompact-enforce.sh
    ```
    Every hook loads `lib/j5-runtime.sh` or `lib/j5-runtime.js` from the folder it is installed in. Without its library a hook adds nothing to the session. `lib/j5-server-tool.py` is what the hooks send to the container to ask the running server; without it every lookup loads the model again, which takes 6 to 7 seconds.
 2. **Replace (or merge)** your `~/.claude/settings.json` hooks with [`setup/hooks.json.enforced.snippet`](../setup/hooks.json.enforced.snippet). The key additions:
@@ -186,14 +224,11 @@ Two more command-type hooks:
 
 ### Installation
 
-1. **Copy the scripts**. They load the `lib/` files copied in the Tier 2 step:
+1. **Install the scripts**:
    ```bash
-   cp setup/hooks/user-prompt-correction.sh ~/.claude/hooks/
-   cp setup/hooks/user-prompt-correction.js ~/.claude/hooks/
-   cp setup/hooks/tool-failure-tracker.js ~/.claude/hooks/
-   chmod +x ~/.claude/hooks/user-prompt-correction.sh
+   python setup/scripts/deploy_hooks.py --deploy --profile claude --add user-prompt-correction.sh tool-failure-tracker.js
    ```
-   The settings name the `.sh` file. It only starts Node on the `.js` file beside it, so the two go together.
+   The settings name the `.sh` file. It only starts Node on the `.js` file beside it, so the two are installed together.
 2. **Extend** `~/.claude/settings.json` with the `UserPromptSubmit` and `PostToolUse` entries from [`setup/hooks.json.enforced.snippet`](../setup/hooks.json.enforced.snippet). If you already have other `PostToolUse` hooks (e.g. a context-monitor), **add** the tool-failure-tracker to the array rather than replacing.
 3. **Verify** with synthetic payloads:
    ```bash
@@ -246,13 +281,9 @@ Three hooks turn the search-first rule from advisory into mandatory:
 
 ### Installation
 
-1. **Copy the scripts**. They load the `lib/` files copied in the Tier 2 step:
+1. **Install the scripts**:
    ```bash
-   cp setup/hooks/memory-context-inject.sh ~/.claude/hooks/
-   cp setup/hooks/memory-context-inject.js ~/.claude/hooks/
-   cp setup/hooks/memory-discipline-track.js ~/.claude/hooks/
-   cp setup/hooks/memory-discipline-enforce.js ~/.claude/hooks/
-   chmod +x ~/.claude/hooks/memory-context-inject.sh
+   python setup/scripts/deploy_hooks.py --deploy --profile claude --add memory-context-inject.sh memory-discipline-track.js memory-discipline-enforce.js
    ```
 2. **Extend** `~/.claude/settings.json` with the `PreToolUse` and `Stop` entries and the **added** `PostToolUse` `memory-discipline-track.js` from [`setup/hooks.json.enforced.snippet`](../setup/hooks.json.enforced.snippet). If you already have `PostToolUse` hooks, **add** the tracker to the array rather than replacing it.
 3. **Write [your own triggers](#your-own-triggers)**. The shipped ones are placeholders. Point yours at the files and commands in *your* repo where a forgotten convention actually bites.
@@ -267,7 +298,7 @@ Three hooks turn the search-first rule from advisory into mandatory:
 
 ### Your own triggers
 
-`memory-context-inject` reads them from `memory-context-triggers.local.json` in the folder it is installed in: `~/.claude/hooks/` for Claude Code, `~/.codex/hooks/` for Codex. Nothing in this repository has that name, so installing newer hooks never touches it. Do not edit the hook itself: the next install would overwrite your patterns.
+`memory-context-inject` reads them from `memory-context-triggers.local.json` in the folder it is installed in: `~/.claude/hooks/` for Claude Code, `~/.codex/hooks/` for Codex. Nothing in this repository has that name, so installing newer hooks never touches it. Do not edit the hook itself: an edited hook no longer gets updates.
 
 ```json
 {

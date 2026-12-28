@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Install Johnny-Five's versioned hooks into a Codex user profile."""
+"""Set Johnny-Five up in a Codex user profile: hook files, hook registration and AGENTS.md.
+
+The hook files themselves are deploy_hooks.py's work, here as for Claude Code.
+Use that script to bring them up to date later.
+"""
 
 from __future__ import annotations
 
@@ -14,22 +18,12 @@ import subprocess
 import sys
 from typing import Any
 
+# Python leaves this folder off the import path when it runs with -I or loads this
+# file by its path, as the tests do.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import deploy_hooks  # noqa: E402
 
-# memory-context-triggers.local.json, beside the hooks, is the user's own and is
-# not listed here: installing, verifying and uninstalling all leave it alone.
-J5_HOOK_FILES = (
-    "session-start-recall.sh",
-    "memory-context-inject.sh",
-    "user-prompt-correction.sh",
-    "precompact-enforce.sh",
-    "tool-failure-tracker.js",
-    "memory-discipline-track.js",
-    "memory-discipline-enforce.js",
-)
-# Started by the .sh file of the same name, never by a registered command. Kept
-# apart because the names above also tell our registered hooks from other people's.
-J5_HOOK_SCRIPTS = ("memory-context-inject.js", "user-prompt-correction.js")
-J5_RUNTIME_FILES = ("j5-runtime.sh", "j5-runtime.js", "j5-server-tool.py")
+
 BEGIN_MARKER = "<!-- BEGIN johnny-five-codex -->"
 END_MARKER = "<!-- END johnny-five-codex -->"
 CANONICAL_WINDOWS_SOURCE = Path(r"Z:\Personal\johnny-five")
@@ -54,7 +48,6 @@ class CodexInstaller:
         self.hooks_dir = self.codex_home / "hooks"
         self.hooks_json = self.codex_home / "hooks.json"
         self.agents_md = self.codex_home / "AGENTS.md"
-        self.source_hooks = source_root / "setup" / "hooks"
         self.codex_setup = source_root / "setup" / "codex"
 
     def _read_json(self, path: Path) -> dict[str, Any]:
@@ -101,7 +94,7 @@ class CodexInstaller:
         command = " ".join(
             str(handler.get(key, "")) for key in ("command", "commandWindows")
         )
-        return any(name in command for name in J5_HOOK_FILES)
+        return any(name in command for name in deploy_hooks.HOOKS)
 
     def _without_j5_handlers(self, manifest: dict[str, Any]) -> dict[str, Any]:
         result = copy.deepcopy(manifest)
@@ -191,20 +184,13 @@ class CodexInstaller:
         desired_agents = self._render_agents(current_agents)
         changes: list[str] = []
 
-        for name in J5_HOOK_FILES + J5_HOOK_SCRIPTS:
-            self._write_if_changed(
-                self.hooks_dir / name,
-                (self.source_hooks / name).read_bytes(),
-                changes,
-                dry_run=dry_run,
-            )
-        for name in J5_RUNTIME_FILES:
-            self._write_if_changed(
-                self.hooks_dir / "lib" / name,
-                (self.source_hooks / "lib" / name).read_bytes(),
-                changes,
-                dry_run=dry_run,
-            )
+        # All of them, because the manifest below registers all of them.
+        source = deploy_hooks.Source(self.source_root)
+        for file in deploy_hooks.deploy(source, self.hooks_dir, add=deploy_hooks.HOOKS, dry_run=dry_run):
+            if file.changed:
+                changes.append(f"write {self.hooks_dir / file.name}")
+            elif file.state != deploy_hooks.CURRENT:
+                changes.append(f"left alone {self.hooks_dir / file.name}: {file.text}")
         self._write_if_changed(
             self.hooks_json,
             self._serialized_json(desired_manifest),
@@ -221,16 +207,9 @@ class CodexInstaller:
 
     def verify(self) -> list[str]:
         errors: list[str] = []
-        for name in J5_HOOK_FILES + J5_HOOK_SCRIPTS:
-            source = self.source_hooks / name
-            target = self.hooks_dir / name
-            if not target.exists() or target.read_bytes() != source.read_bytes():
-                errors.append(f"hook drift: {target}")
-        for name in J5_RUNTIME_FILES:
-            source = self.source_hooks / "lib" / name
-            target = self.hooks_dir / "lib" / name
-            if not target.exists() or target.read_bytes() != source.read_bytes():
-                errors.append(f"runtime drift: {target}")
+        for file in deploy_hooks.check(deploy_hooks.Source(self.source_root), self.hooks_dir):
+            if file.state != deploy_hooks.CURRENT:
+                errors.append(f"hook drift: {self.hooks_dir / file.name}: {file.text}")
         try:
             current = self._read_json(self.hooks_json)
             if self._merged_manifest(current) != current:
@@ -264,10 +243,7 @@ class CodexInstaller:
             changes,
             dry_run=dry_run,
         )
-        for path in [
-            *(self.hooks_dir / name for name in J5_HOOK_FILES + J5_HOOK_SCRIPTS),
-            *(self.hooks_dir / "lib" / name for name in J5_RUNTIME_FILES),
-        ]:
+        for path in [self.hooks_dir / name for name in reversed(deploy_hooks.SHIPPED)]:
             if not path.exists():
                 continue
             changes.append(f"remove {path}")
@@ -324,6 +300,8 @@ def main() -> int:
     try:
         _validate_canonical_source(source_root)
         _validate_container_inventory()
+        if args.install:
+            deploy_hooks.require_default_branch(deploy_hooks.Source(source_root))
         installer = CodexInstaller(home=Path.home(), source_root=source_root)
         if args.verify:
             errors = installer.verify()
@@ -341,7 +319,7 @@ def main() -> int:
         print("Project MCP configuration snippet:")
         print((source_root / "setup" / "codex" / "config.toml.snippet").read_text(encoding="utf-8"))
         return 0
-    except InstallerError as error:
+    except (InstallerError, deploy_hooks.DeployError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
 

@@ -26,7 +26,7 @@ If a step says "see snippet block 1" — open `CLAUDE_MD_SNIPPETS.md` and use th
 
 Ask whether the target is Claude Code or Codex.
 
-- **Codex:** run `python setup/scripts/install-codex.py --dry-run`, show the proposed merge, then run `--install` after confirmation and `--verify`. Report [`setup/codex/config.toml.snippet`](../../setup/codex/config.toml.snippet) for project MCP configuration and have the user review `/hooks` trust. Stop after the Codex verification path; do not execute the Claude-specific steps below.
+- **Codex:** run `python setup/scripts/install-codex.py --dry-run`, show the proposed merge, then run `--install` after confirmation and `--verify`. `--install` leaves a hook file somebody edited alone and says so. `python setup/scripts/deploy_hooks.py` checks and updates the files later. Report [`setup/codex/config.toml.snippet`](../../setup/codex/config.toml.snippet) for project MCP configuration and have the user review `/hooks` trust. Stop after the Codex verification path; do not execute the Claude-specific steps below.
 - **Claude Code:** continue with this runbook and the Claude files named below.
 
 Never register Johnny-Five at both global and project hook layers in Codex. Matching hooks from active layers run concurrently.
@@ -73,14 +73,10 @@ cat ~/.claude/mcp.json 2>/dev/null | grep -q "johnny-five" && echo "MCP_OK" || e
 ### 1e. Global hooks present and current
 
 ```bash
-for h in session-start-recall.sh memory-context-inject.sh memory-context-inject.js user-prompt-correction.sh user-prompt-correction.js precompact-enforce.sh tool-failure-tracker.js memory-discipline-track.js memory-discipline-enforce.js lib/j5-runtime.sh lib/j5-runtime.js lib/j5-server-tool.py; do
-  if cmp -s setup/hooks/$h ~/.claude/hooks/$h; then echo "HOOK_${h}_OK"
-  elif test -f ~/.claude/hooks/$h; then echo "HOOK_${h}_DIFFERS"
-  else echo "HOOK_${h}_MISSING"; fi
-done
+python setup/scripts/deploy_hooks.py --profile claude
 ```
 
-`DIFFERS` is an older version, or one somebody edited. If any hook is not `OK`, copy all of them in 4d: the files depend on each other, so a mix of versions can keep an old hook running.
+It changes nothing. If every file is `current`, skip 4d. What the other answers mean is under "Keeping installed hooks current" in [`docs/INTEGRATION.md`](../../docs/INTEGRATION.md#keeping-installed-hooks-current).
 
 ### 1f. Global CLAUDE.md has the snippet
 
@@ -179,41 +175,24 @@ If `~/.claude/mcp.json` doesn't exist, create it with the SSE endpoint:
 
 If it exists with other servers, parse it as JSON, add only the `johnny-five` key, write a timestamped backup, and preserve every unrelated server. Verify the resulting file parses and the URL ends in `/sse/`.
 
-### 4d. Copy hooks to `~/.claude/hooks/` (if any `HOOK_*` is not `OK`)
+### 4d. Install the hooks in `~/.claude/hooks/` (if 1e said anything but `current`)
 
-Before you copy over a file that `DIFFERS`, look at the difference. Somebody's own edits are not yours to lose: ask first.
+Run this from the checkout's default branch:
 
 ```bash
-mkdir -p ~/.claude/hooks
-cp setup/hooks/session-start-recall.sh ~/.claude/hooks/
-cp setup/hooks/memory-context-inject.sh ~/.claude/hooks/
-cp setup/hooks/memory-context-inject.js ~/.claude/hooks/
-cp setup/hooks/precompact-enforce.sh ~/.claude/hooks/
-cp setup/hooks/user-prompt-correction.sh ~/.claude/hooks/
-cp setup/hooks/user-prompt-correction.js ~/.claude/hooks/
-cp setup/hooks/tool-failure-tracker.js ~/.claude/hooks/
-cp setup/hooks/memory-discipline-track.js ~/.claude/hooks/
-cp setup/hooks/memory-discipline-enforce.js ~/.claude/hooks/
-mkdir -p ~/.claude/hooks/lib
-cp setup/hooks/lib/j5-runtime.sh setup/hooks/lib/j5-runtime.js setup/hooks/lib/j5-server-tool.py ~/.claude/hooks/lib/
-chmod +x ~/.claude/hooks/*.sh
+python setup/scripts/deploy_hooks.py --deploy --profile claude --add all
 ```
 
-If an installed `memory-context-inject.sh` has trigger patterns someone added to it, move them to `~/.claude/hooks/memory-context-triggers.local.json` before copying over it. The format is under "Your own triggers" in `docs/INTEGRATION.md`. That file is the user's: never overwrite it.
+It installs what is not there, updates older versions, and keeps a dated backup of what it replaces.
 
-Verify each:
+A `locally modified` file is somebody's own edit, and it stays as it is. Do not copy over it by hand. Show the user the difference (`git diff --no-index setup/hooks/<file> ~/.claude/hooks/<file>`) and ask. If they want the shipped version, add `--overwrite <file>` to the command above. If an installed `memory-context-inject.sh` has trigger patterns someone added to it, move them to `~/.claude/hooks/memory-context-triggers.local.json` first. The format is under "Your own triggers" in `docs/INTEGRATION.md`. That file is the user's: never overwrite it.
+
+Verify: run the check of 1e again. It must exit with 0, and every file must be `current` or one the user chose to keep.
+
+Then ask whether later pulls should update the hooks by themselves. If yes, run this once in the main checkout:
+
 ```bash
-test -x ~/.claude/hooks/session-start-recall.sh && echo OK
-test -x ~/.claude/hooks/memory-context-inject.sh && echo OK
-test -x ~/.claude/hooks/precompact-enforce.sh && echo OK
-test -x ~/.claude/hooks/user-prompt-correction.sh && echo OK
-test -f ~/.claude/hooks/tool-failure-tracker.js && echo OK
-test -f ~/.claude/hooks/memory-discipline-track.js && echo OK
-test -f ~/.claude/hooks/memory-discipline-enforce.js && echo OK
-test -f ~/.claude/hooks/memory-context-inject.js && echo OK
-test -f ~/.claude/hooks/user-prompt-correction.js && echo OK
-test -f ~/.claude/hooks/lib/j5-runtime.js && echo OK
-test -f ~/.claude/hooks/lib/j5-server-tool.py && echo OK
+git config core.hooksPath "$(git rev-parse --show-toplevel)/.githooks"
 ```
 
 ### 4e. Register hooks in `~/.claude/settings.json` (if `SETTINGS_MISSING`)
@@ -470,7 +449,7 @@ This command is idempotent. On re-run:
 - Image build: skipped (image exists).
 - Container: started (if stopped) or no-op (if running).
 - MCP config: `jq` merge is idempotent (same key, same value).
-- Hooks: `cp` overwrites with current versions (this is correct — keeps users on the latest hook scripts).
+- Hooks: `deploy_hooks.py` updates older versions, leaves files somebody edited alone, and says which those are.
 - Settings.json: `jq` deep-merge is idempotent on the registered hook entries.
 - CLAUDE.md snippet: detected by markers; if `v1` markers exist, no append. If a future `v2` ships, prompt to upgrade.
 - Project wiring: re-confirm with the user before re-applying.

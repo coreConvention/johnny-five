@@ -10,6 +10,7 @@ Built on SQLite + FTS5 + [sqlite-vec](https://github.com/asg017/sqlite-vec) with
 >
 > - **Claude Code:** clone this repo, open Claude Code in the clone, and run [`/integrate`](.claude/commands/integrate.md).
 > - **Codex:** clone to the canonical local path, then run `python setup/scripts/install-codex.py --dry-run` followed by `--install`. The installer merges only Johnny-Five-owned handlers and preserves unrelated global hooks.
+> - **Updating?** Installed hooks are copies, so a pull does not change them. `python setup/scripts/deploy_hooks.py` says what is behind and `--deploy` updates it, for both clients: [Keeping installed hooks current](docs/INTEGRATION.md#keeping-installed-hooks-current).
 > - **Don't have it cloned yet?** Use the [Canned Claude prompt](#canned-claude-prompt) below — paste into a fresh Claude Code session and it'll handle the clone + setup.
 > - **Want to read first or set up by hand?** [`docs/INTEGRATION.md`](docs/INTEGRATION.md) is the three-tier walkthrough; [`docs/BEST_PRACTICES.md`](docs/BEST_PRACTICES.md) covers the discipline rules with citations.
 
@@ -575,7 +576,7 @@ configs in **[docs/INTEGRATION.md](docs/INTEGRATION.md)**:
 | **3 — Self-improvement loop** | `UserPromptSubmit` correction-search + `PostToolUse` failure-tracker | You want memory to compound from corrections |
 | **4 — Enforced search-first** | `PreToolUse` pre-search + a command-type `Stop` hook that **blocks** finishing on heavy-edit-without-store or correction-without-search | You want the discipline mandatory, not optional |
 
-The steps below describe Claude Code's Tier 1. Tiers 2–4 share the runtime-neutral scripts in [`setup/hooks/`](setup/hooks/). Claude Code wires them through [`/integrate`](.claude/commands/integrate.md); Codex uses `setup/scripts/install-codex.py` and command handlers only.
+The steps below describe Claude Code's Tier 1. Tiers 2–4 share the runtime-neutral scripts in [`setup/hooks/`](setup/hooks/). Claude Code wires them through [`/integrate`](.claude/commands/integrate.md); Codex uses `setup/scripts/install-codex.py` and command handlers only. Both install the scripts through `setup/scripts/deploy_hooks.py`, which also updates them.
 
 ### 1. Add to your CLAUDE.md
 
