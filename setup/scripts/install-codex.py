@@ -187,8 +187,10 @@ class CodexInstaller:
         # All of them, because the manifest below registers all of them.
         source = deploy_hooks.Source(self.source_root)
         files = deploy_hooks.deploy(source, self.hooks_dir, add=deploy_hooks.HOOKS, dry_run=dry_run)
-        if not dry_run and (behind := [f"{file.name}: {file.text}" for file in files if file.behind]):
-            raise InstallerError(f"nothing was registered, because some hook files are not in place: {'; '.join(behind)}")
+        # A client reports an error at every event whose hook is not there.
+        absent = [f"{file.name}: {file.text}" for file in files if file.behind or not (self.hooks_dir / file.name).is_file()]
+        if absent and not dry_run:
+            raise InstallerError(f"nothing was registered, because some hook files are not in place: {'; '.join(absent)}")
         for file in files:
             if file.changed:
                 changes.append(f"write {self.hooks_dir / file.name}")

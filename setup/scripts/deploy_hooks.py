@@ -81,6 +81,8 @@ class HookFile:
     """What the report says about it."""
     found: str = ""
     """The blob id of the installed copy, or nothing when there is none."""
+    linked: bool = False
+    """Whether it, or the folder it is in, is a link. Then it is kept in a place that is not ours to write."""
     changed: bool = False
     backup: Path | None = None
 
@@ -158,7 +160,10 @@ class Source:
 
     def elsewhere(self, name: str, blob: str) -> str:
         """The commit outside this history that made ``blob`` the content of ``name``, if there is one."""
-        commits = self._text("log", "--all", "--reverse", "--format=%h", f"--find-object={blob}", "--", f"{FOLDER}/{name}", optional=True)
+        commits = self._text(
+            "log", "--all", "--full-history", "-m", "--reverse", "--format=%h", f"--find-object={blob}", "--", f"{FOLDER}/{name}",
+            optional=True,
+        )
         return commits.partition("\n")[0]
 
     def merged(self) -> bool:
@@ -190,7 +195,6 @@ def _difference(installed: bytes, committed: bytes) -> str:
 
 
 def _linked(hooks_dir: Path, name: str) -> bool:
-    """Whether ``name``, or the folder it is in, is a link. Then the file is kept in a place that is not ours to write."""
     expected = os.path.join(os.path.realpath(hooks_dir), name)
     return os.path.normcase(os.path.realpath(hooks_dir / name)) != os.path.normcase(expected)
 
@@ -208,22 +212,24 @@ def check(source: Source, hooks_dir: Path) -> list[HookFile]:
     files: list[HookFile] = []
     for name, versions in source.versions.items():
         found = source.blob_id(installed[name]) if name in installed else ""
+        linked = _linked(hooks_dir, name)
         if found == versions[0]:
-            files.append(HookFile(name, CURRENT, "current", found))
-        elif _linked(hooks_dir, name):
-            how = "reached through a link" if found else "a link to a file that is not there"
-            files.append(HookFile(name, MODIFIED, f"locally modified, {how}", found))
+            state, text = CURRENT, "current"
+        elif linked and not found:
+            state, text = MODIFIED, "locally modified, a link to a file that is not there"
         elif not found and name in needed_by:
-            files.append(HookFile(name, MISSING, f"missing, and {needed_by[name]} needs it"))
+            state, text = MISSING, f"missing, and {needed_by[name]} needs it"
         elif not found:
-            files.append(HookFile(name, ABSENT, "not installed"))
-        elif found in versions:
-            files.append(HookFile(name, BEHIND, f"{_count(versions.index(found), 'version')} behind", found))
-        elif commit := source.elsewhere(name, found):
-            files.append(HookFile(name, MODIFIED, f"locally modified, as in commit {commit}, which this branch does not have", found))
+            state, text = ABSENT, "not installed"
+        elif found in versions and not linked:
+            state, text = BEHIND, f"{_count(versions.index(found), 'version')} behind"
         else:
-            difference = _difference(installed[name], source.content(name))
-            files.append(HookFile(name, MODIFIED, f"locally modified, {difference}", found))
+            state, text = MODIFIED, f"locally modified, {_difference(installed[name], source.content(name))}"
+            if linked:
+                text += ", reached through a link"
+            elif commit := source.elsewhere(name, found):
+                text += f", as in commit {commit}, which this branch does not have"
+        files.append(HookFile(name, state, text, found, linked))
     return files
 
 
@@ -265,7 +271,7 @@ def deploy(
                 if file.found:
                     backup = backup or _new_backup_folder(hooks_dir)
                     file.backup = backup
-                _replace(hooks_dir / file.name, source.content(file.name), file, source, deadline)
+                _replace(hooks_dir, file, source, deadline)
             except OSError as error:
                 file.text += f", could not be replaced: {error.strerror or error}"
                 kept.add(file.name)
@@ -287,8 +293,9 @@ def _new_backup_folder(hooks_dir: Path) -> Path:
     raise FileExistsError(f"{hooks_dir / name} already exists")
 
 
-def _replace(path: Path, content: bytes, file: HookFile, source: Source, deadline: float) -> None:
-    """Put ``content`` at ``path`` in one step, after saving what is there in ``file.backup``."""
+def _replace(hooks_dir: Path, file: HookFile, source: Source, deadline: float) -> None:
+    """Put the committed version in place in one step, after saving what is there in ``file.backup``."""
+    path = hooks_dir / file.name
     mode = 0o644
     if file.backup:
         saved = file.backup / file.name
@@ -303,13 +310,14 @@ def _replace(path: Path, content: bytes, file: HookFile, source: Source, deadlin
     fresh = Path(fresh_name)
     try:
         with os.fdopen(handle, "wb") as stream:
-            stream.write(content)
+            stream.write(source.content(file.name))
             stream.flush()
             os.fsync(stream.fileno())
         fresh.chmod(mode)
         while True:
             # Checked before each try, because the wait leaves time to edit the file.
-            if (source.blob_id(path.read_bytes()) if path.exists() else "") != file.found:
+            found = source.blob_id(path.read_bytes()) if path.exists() else ""
+            if (found, _linked(hooks_dir, file.name)) != (file.found, file.linked):
                 raise OSError("it changed while this ran")
             try:
                 os.replace(fresh, path)

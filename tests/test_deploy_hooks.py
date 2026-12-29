@@ -215,11 +215,17 @@ def test_a_version_made_by_solving_a_conflict_is_known(repo: Path, home: Path) -
     assert said(run(repo, home).stdout)["claude"][name] == "1 version behind"
 
 
-def test_a_version_from_another_branch_is_named_and_left_alone(repo: Path, home: Path) -> None:
+@pytest.mark.parametrize("made_by", ["a commit", "a merge"])
+def test_a_version_from_another_branch_is_named_and_left_alone(made_by: str, repo: Path, home: Path) -> None:
     """Nobody edited it, but this history does not say whether it is older."""
     env = git_env(home)
     name = "precompact-enforce.sh"
     git(repo, "switch", "-qc", "side", env=env)
+    if made_by == "a merge":
+        git(repo, "switch", "-qc", "other", env=env)
+        commit(repo, "other", {"other.txt": b"other\n"}, env)
+        git(repo, "switch", "-q", "side", env=env)
+        git(repo, "merge", "-q", "--no-commit", "--no-ff", "other", env=env)
     commit(repo, "side", {f"setup/hooks/{name}": b"side\n"}, env)
     side = git(repo, "rev-parse", "--short", "HEAD", env=env).stdout.strip()
     git(repo, "switch", "-q", "main", env=env)
@@ -227,7 +233,9 @@ def test_a_version_from_another_branch_is_named_and_left_alone(repo: Path, home:
 
     result = run(repo, home, "--deploy")
 
-    assert said(result.stdout)["claude"][name] == f"locally modified, as in commit {side}, which this branch does not have"
+    assert said(result.stdout)["claude"][name] == (
+        f"locally modified, 3 lines differ, as in commit {side}, which this branch does not have"
+    )
     assert installed(home)[name] == b"side\n"
 
 
@@ -379,7 +387,7 @@ def make_link(link: Path, target: Path) -> None:
         pytest.skip("this account may not create links")
 
 
-THROUGH_A_LINK = "locally modified, reached through a link"
+THROUGH_A_LINK = "locally modified, 1 line differs, reached through a link"
 LINK_TO_NOTHING = "locally modified, a link to a file that is not there"
 
 
@@ -643,6 +651,33 @@ def test_a_file_edited_while_the_deploy_waits_is_not_replaced(
 
     assert "changed while this ran" in files[name].text
     assert installed(home) == {other: content(other) for other in FILES} | {name: b"edited just now\n"}
+
+
+@pytest.mark.parametrize("before", [content("tool-failure-tracker.js", 1), None], ids=["behind", "absent"])
+def test_a_link_made_while_the_deploy_waits_is_not_replaced(
+    before: bytes | None, shared_repo: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = "tool-failure-tracker.js"
+    module = load()
+    if before is not None:
+        write(hooks_dir(home), {name: before})
+    link = hooks_dir(home) / name
+    replace: Callable[..., None] = os.replace
+
+    def busy(source: Any, target: Any) -> None:
+        if Path(target) == link and not link.is_symlink():
+            if before is not None:
+                shutil.move(link, home / "moved.js")
+            make_link(link, home / "moved.js")
+            raise PermissionError(13, "in use")
+        replace(source, target)
+
+    monkeypatch.setattr(module.os, "replace", busy)
+
+    files = {file.name: file for file in module.deploy(module.Source(shared_repo), hooks_dir(home), add=[name])}
+
+    assert "changed while this ran" in files[name].text
+    assert link.is_symlink()
 
 
 @pytest.mark.parametrize("branch", ["topic-2", "main"])

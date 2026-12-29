@@ -181,6 +181,26 @@ def test_a_hook_whose_file_cannot_be_installed_is_not_registered(tmp_path: Path)
     assert not (tmp_path / ".codex" / "hooks.json").exists()
 
 
+def test_a_hook_that_disappears_during_the_install_is_not_registered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_installer_module()
+    installer = module.CodexInstaller(home=tmp_path, source_root=ROOT)
+    deploy = module.deploy_hooks.deploy
+
+    def deploy_then_delete(*args: Any, **kwargs: Any) -> Any:
+        files = deploy(*args, **kwargs)
+        (tmp_path / ".codex" / "hooks" / "tool-failure-tracker.js").unlink()
+        return files
+
+    monkeypatch.setattr(module.deploy_hooks, "deploy", deploy_then_delete)
+
+    with pytest.raises(installer.error_type, match="tool-failure-tracker.js"):
+        installer.install()
+
+    assert not (tmp_path / ".codex" / "hooks.json").exists()
+
+
 def test_a_hook_that_is_a_link_to_nothing_is_not_registered(tmp_path: Path) -> None:
     installer = _installer(tmp_path)
     hooks = tmp_path / ".codex" / "hooks"
