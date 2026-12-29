@@ -27,6 +27,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -85,7 +86,8 @@ class HookFile:
 
     @property
     def behind(self) -> bool:
-        return self.state in (BEHIND, MISSING)
+        # A link to nothing is the user's, so it is not replaced. But no hook can run or load it.
+        return self.state in (BEHIND, MISSING) or (self.state == MODIFIED and not self.found)
 
 
 def parts_of(name: str) -> list[str]:
@@ -209,7 +211,8 @@ def check(source: Source, hooks_dir: Path) -> list[HookFile]:
         if found == versions[0]:
             files.append(HookFile(name, CURRENT, "current", found))
         elif _linked(hooks_dir, name):
-            files.append(HookFile(name, MODIFIED, "locally modified, reached through a link", found))
+            how = "reached through a link" if found else "a link to a file that is not there"
+            files.append(HookFile(name, MODIFIED, f"locally modified, {how}", found))
         elif not found and name in needed_by:
             files.append(HookFile(name, MISSING, f"missing, and {needed_by[name]} needs it"))
         elif not found:
@@ -296,9 +299,10 @@ def _replace(path: Path, content: bytes, file: HookFile, source: Source, deadlin
         mode |= 0o111
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    fresh = path.with_name(f".{path.name}.{os.getpid()}.new")
+    handle, fresh_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".new", dir=path.parent)
+    fresh = Path(fresh_name)
     try:
-        with fresh.open("wb") as stream:
+        with os.fdopen(handle, "wb") as stream:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
@@ -328,7 +332,7 @@ def _brief(profile: str, files: list[HookFile]) -> str:
     counts = (
         (sum(file.changed for file in files), "updated"),
         (sum(file.behind for file in files), "still behind"),
-        (sum(file.state == MODIFIED for file in files), "locally modified"),
+        (sum(file.state == MODIFIED and not file.behind for file in files), "locally modified"),
     )
     return f"{profile} " + (", ".join(f"{number} {what}" for number, what in counts if number) or "nothing to update")
 

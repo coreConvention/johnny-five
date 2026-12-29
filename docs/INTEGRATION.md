@@ -79,7 +79,7 @@ For each file it says one of these:
 | `current` | The same bytes as the commit you have checked out | nothing |
 | `2 versions behind` | The same bytes as an older version in this repository's history | replaces it |
 | `missing` | A hook you have installed loads this file, and it is not there | installs it |
-| `locally modified, 4 lines differ` | No version in this repository's history has these bytes, so somebody edited it. A version that only another branch has counts too, and the report names its commit. So does a file reached through a link, unless it is current | leaves it alone |
+| `locally modified, 4 lines differ` | No version in this repository's history has these bytes, so somebody edited it. A version that only another branch has counts too, and the report names its commit. So does a file reached through a link, unless it is current. A link to a file that is not there counts as missing too | leaves it alone |
 | `not installed` | A hook this profile does not have | leaves it out |
 
 The exit code is 1 when a file is behind or missing, and still is after `--deploy`. It is 0 otherwise, also when files are locally modified, and 2 when the script could not do its work.
@@ -90,6 +90,7 @@ The exit code is 1 when a file is behind or missing, and still is after `--deplo
 - **You can run it while sessions are open.** Each file is replaced in one step, and the files a hook loads arrive before the hook. What was replaced is kept in `backup-<date and time>` in the hooks folder. Windows does not let a script be replaced while it runs, so the deploy waits up to 15 seconds, then says which file it could not replace. Run it again.
 - **It deploys merged work only.** Every open session runs the installed hooks, so the commit you have checked out must be on `origin/main`. The report works on any commit. Files are installed as they are committed, whatever `core.autocrlf` did to the working copies.
 - It only ever writes the files this repository ships. Your settings, `*.local.json` files and other people's hooks in the same folder stay as they are.
+- **Links**: `--overwrite` puts the file in place of a link to it. When `lib` is itself a link, `--overwrite lib/<file>` writes the file in the folder the link leads to. When the whole hooks folder is a link, the script works in the folder it leads to.
 
 ### After every pull
 

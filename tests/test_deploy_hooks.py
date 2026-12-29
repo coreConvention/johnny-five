@@ -380,6 +380,7 @@ def make_link(link: Path, target: Path) -> None:
 
 
 THROUGH_A_LINK = "locally modified, reached through a link"
+LINK_TO_NOTHING = "locally modified, a link to a file that is not there"
 
 
 def test_a_link_is_left_alone_and_so_is_what_it_points_to(shared_repo: Path, home: Path) -> None:
@@ -410,9 +411,24 @@ def test_a_link_to_a_file_that_is_not_there_does_not_create_it(shared_repo: Path
 
     result = run(shared_repo, home, "--deploy", "--profile", "claude", "--add", "all")
 
-    assert said(result.stdout)["claude"][link.name] == THROUGH_A_LINK
+    assert said(result.stdout)["claude"][link.name] == LINK_TO_NOTHING
     assert link.is_symlink()
     assert not (hooks_dir(home) / "memory-context-triggers.local.json").exists()
+
+
+@pytest.mark.parametrize("args", [(), ("--deploy",)], ids=["report", "deploy"])
+def test_a_link_to_a_file_that_is_not_there_counts_as_missing(args: tuple[str, ...], shared_repo: Path, home: Path) -> None:
+    """The hook that loads it cannot run, so this is not a matter of taste either."""
+    install(home, profiles=("claude",))
+    link = hooks_dir(home) / "lib" / "j5-runtime.sh"
+    link.unlink()
+    make_link(link, home / "nowhere.sh")
+
+    result = run(shared_repo, home, *args)
+
+    assert said(result.stdout)["claude"]["lib/j5-runtime.sh"] == LINK_TO_NOTHING
+    assert result.returncode == 1
+    assert run(shared_repo, home, *args, "--brief").stdout.startswith("johnny-five hooks: claude 1 still behind; codex")
 
 
 def test_a_linked_folder_is_not_written_to(shared_repo: Path, home: Path) -> None:
@@ -430,7 +446,8 @@ def test_a_linked_folder_is_not_written_to(shared_repo: Path, home: Path) -> Non
     assert tree(elsewhere) == before
     report = said(result.stdout)["claude"]
     assert report["lib/j5-server-tool.py"] == "current"
-    assert report["lib/j5-runtime.sh"] == report["lib/j5-runtime.js"] == THROUGH_A_LINK
+    assert report["lib/j5-runtime.sh"] == THROUGH_A_LINK
+    assert report["lib/j5-runtime.js"] == LINK_TO_NOTHING
 
 
 def test_files_that_are_not_shipped_hooks_are_never_touched(shared_repo: Path, home: Path) -> None:
@@ -521,6 +538,17 @@ def test_files_arrive_before_the_files_that_load_them(
     kinds = [0 if name.startswith("lib/") else 1 if name.endswith(".js") else 2 for name in arrived]
     assert kinds == sorted(kinds)
     assert arrived[0] == "lib/j5-server-tool.py"
+
+
+def test_the_temporary_file_does_not_take_the_place_of_another_file(shared_repo: Path, home: Path) -> None:
+    module = load()
+    name = "tool-failure-tracker.js"
+    theirs = f".{name}.{os.getpid()}.new"
+    install(home, {name: content(name, 1), theirs: b"theirs"})
+
+    module.deploy(module.Source(shared_repo), hooks_dir(home))
+
+    assert installed(home) == {other: content(other) for other in FILES} | {theirs: b"theirs"}
 
 
 def test_a_file_that_is_in_use_is_replaced_once_it_is_free(

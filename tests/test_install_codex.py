@@ -181,6 +181,21 @@ def test_a_hook_whose_file_cannot_be_installed_is_not_registered(tmp_path: Path)
     assert not (tmp_path / ".codex" / "hooks.json").exists()
 
 
+def test_a_hook_that_is_a_link_to_nothing_is_not_registered(tmp_path: Path) -> None:
+    installer = _installer(tmp_path)
+    hooks = tmp_path / ".codex" / "hooks"
+    hooks.mkdir(parents=True)
+    try:
+        (hooks / "precompact-enforce.sh").symlink_to(tmp_path / "nowhere.sh")
+    except OSError:
+        pytest.skip("this account may not create links")
+
+    with pytest.raises(installer.error_type, match="precompact-enforce.sh"):
+        installer.install()
+
+    assert not (tmp_path / ".codex" / "hooks.json").exists()
+
+
 def test_local_triggers_are_never_touched(tmp_path: Path) -> None:
     installer = _installer(tmp_path)
     installer.install()
