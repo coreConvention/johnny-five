@@ -215,6 +215,22 @@ def test_a_version_made_by_solving_a_conflict_is_known(repo: Path, home: Path) -
     assert said(run(repo, home).stdout)["claude"][name] == "1 version behind"
 
 
+def test_a_version_from_another_branch_is_named_and_left_alone(repo: Path, home: Path) -> None:
+    """Nobody edited it, but this history does not say whether it is older."""
+    env = git_env(home)
+    name = "precompact-enforce.sh"
+    git(repo, "switch", "-qc", "side", env=env)
+    commit(repo, "side", {f"setup/hooks/{name}": b"side\n"}, env)
+    side = git(repo, "rev-parse", "--short", "HEAD", env=env).stdout.strip()
+    git(repo, "switch", "-q", "main", env=env)
+    install(home, {name: b"side\n"})
+
+    result = run(repo, home, "--deploy")
+
+    assert said(result.stdout)["claude"][name] == f"locally modified, as in commit {side}, which this branch does not have"
+    assert installed(home)[name] == b"side\n"
+
+
 def test_nothing_behind_exits_with_zero(shared_repo: Path, home: Path) -> None:
     install(home, {"precompact-enforce.sh": b"mine\n"})
     (hooks_dir(home) / "tool-failure-tracker.js").unlink()
@@ -356,6 +372,67 @@ def test_a_locally_modified_file_is_replaced_when_it_is_named(shared_repo: Path,
     assert installed(home, "codex")["precompact-enforce.sh"] == mine["precompact-enforce.sh"]
 
 
+def make_link(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except OSError:
+        pytest.skip("this account may not create links")
+
+
+THROUGH_A_LINK = "locally modified, reached through a link"
+
+
+def test_a_link_is_left_alone_and_so_is_what_it_points_to(shared_repo: Path, home: Path) -> None:
+    name = "tool-failure-tracker.js"
+    old = content(name, 1)
+    install(home, profiles=("claude",))
+    write(home, {"dotfiles/tracker.js": old})
+    link = hooks_dir(home) / name
+    link.unlink()
+    make_link(link, home / "dotfiles" / "tracker.js")
+
+    result = run(shared_repo, home, "--deploy")
+
+    assert said(result.stdout)["claude"][name] == THROUGH_A_LINK
+    assert link.is_symlink()
+
+    run(shared_repo, home, "--deploy", "--profile", "claude", "--overwrite", name)
+
+    assert not link.is_symlink()
+    assert link.read_bytes() == content(name)
+    assert (home / "dotfiles" / "tracker.js").read_bytes() == old
+
+
+def test_a_link_to_a_file_that_is_not_there_does_not_create_it(shared_repo: Path, home: Path) -> None:
+    hooks_dir(home).mkdir()
+    link = hooks_dir(home) / "precompact-enforce.sh"
+    make_link(link, hooks_dir(home) / "memory-context-triggers.local.json")
+
+    result = run(shared_repo, home, "--deploy", "--profile", "claude", "--add", "all")
+
+    assert said(result.stdout)["claude"][link.name] == THROUGH_A_LINK
+    assert link.is_symlink()
+    assert not (hooks_dir(home) / "memory-context-triggers.local.json").exists()
+
+
+def test_a_linked_folder_is_not_written_to(shared_repo: Path, home: Path) -> None:
+    """It can be the working folder of another checkout."""
+    install(home, profiles=("claude",))
+    elsewhere = home / "elsewhere"
+    shutil.move(hooks_dir(home) / "lib", elsewhere)
+    write(elsewhere, {"j5-runtime.sh": content("lib/j5-runtime.sh", 1)})
+    (elsewhere / "j5-runtime.js").unlink()
+    make_link(hooks_dir(home) / "lib", elsewhere)
+    before = tree(elsewhere)
+
+    result = run(shared_repo, home, "--deploy")
+
+    assert tree(elsewhere) == before
+    report = said(result.stdout)["claude"]
+    assert report["lib/j5-server-tool.py"] == "current"
+    assert report["lib/j5-runtime.sh"] == report["lib/j5-runtime.js"] == THROUGH_A_LINK
+
+
 def test_files_that_are_not_shipped_hooks_are_never_touched(shared_repo: Path, home: Path) -> None:
     others = {
         ".claude/settings.json": b'{"hooks": {}}',
@@ -433,7 +510,7 @@ def test_files_arrive_before_the_files_that_load_them(
     replace: Callable[..., None] = os.replace
 
     def record(source: Any, target: Any) -> None:
-        arrived.append(Path(target).relative_to(hooks_dir(home).resolve()).as_posix())
+        arrived.append(Path(target).relative_to(hooks_dir(home)).as_posix())
         replace(source, target)
 
     monkeypatch.setattr(module.os, "replace", record)
@@ -512,18 +589,49 @@ def test_a_file_edited_while_the_deploy_runs_is_not_replaced(
     assert installed(home)["tool-failure-tracker.js"] == b"edited just now\n"
 
 
-def test_only_the_default_branch_is_deployed(repo: Path, home: Path) -> None:
-    """Every session on the machine runs the installed hooks, so unmerged work stays out of them."""
-    git(repo, "switch", "-qc", "unmerged", env=git_env(home))
-    install(home, {"tool-failure-tracker.js": content("tool-failure-tracker.js", 1)})
+@pytest.mark.parametrize("before", [content("tool-failure-tracker.js", 1), None], ids=["behind", "absent"])
+def test_a_file_edited_while_the_deploy_waits_is_not_replaced(
+    before: bytes | None, shared_repo: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The wait for a script that is in use can take seconds."""
+    name = "tool-failure-tracker.js"
+    module = load()
+    install(home, {name: before or b""}, profiles=("claude",))
+    if before is None:
+        (hooks_dir(home) / name).unlink()
+    replace: Callable[..., None] = os.replace
+    edited: list[bool] = []
+
+    def busy(source: Any, target: Any) -> None:
+        if not edited:
+            edited.append(True)
+            write(hooks_dir(home), {name: b"edited just now\n"})
+            raise PermissionError(13, "in use")
+        replace(source, target)
+
+    monkeypatch.setattr(module.os, "replace", busy)
+
+    files = {file.name: file for file in module.deploy(module.Source(shared_repo), hooks_dir(home), add=[name])}
+
+    assert "changed while this ran" in files[name].text
+    assert installed(home) == {other: content(other) for other in FILES} | {name: b"edited just now\n"}
+
+
+@pytest.mark.parametrize("branch", ["topic-2", "main"])
+def test_only_merged_work_is_deployed(branch: str, repo: Path, home: Path) -> None:
+    """Every session on the machine runs the installed hooks. A commit that is only local was not reviewed."""
+    env = git_env(home)
+    git(repo, "switch", "-qC", branch, env=env)
+    commit(repo, "local", {"setup/hooks/tool-failure-tracker.js": b"not merged\n"}, env)
+    install(home)
     before = tree(home)
 
     result = run(repo, home, "--deploy")
 
     assert result.returncode == 2
-    assert "unmerged" in result.stderr
+    assert "origin/main" in result.stderr
     assert tree(home) == before
-    assert run(repo, home).returncode == 1, "reporting works on any branch"
+    assert run(repo, home).returncode == 1, "reporting works on any commit"
 
 
 def test_an_inherited_git_dir_does_not_change_the_source(shared_repo: Path, home: Path) -> None:
@@ -603,6 +711,26 @@ def test_a_merge_in_a_worktree_deploys_nothing(armed: Path, home: Path, tmp_path
     publish(armed, home, {"setup/hooks/tool-failure-tracker.js": b"new\n"})
 
     assert pull(worktree, home, "pull", "-q", "origin", "main") == []
+    assert tree(home) == before
+
+
+def test_a_local_merge_that_was_not_pushed_deploys_nothing(armed: Path, home: Path) -> None:
+    """Its deploy script is as unreviewed as its hooks, so that does not run either."""
+    env = git_env(home)
+    install(home)
+    before = tree(home)
+    git(armed, "switch", "-qc", "topic-2", env=env)
+    ran = home / "ran"
+    commit(armed, "local", {
+        "setup/hooks/tool-failure-tracker.js": b"not merged\n",
+        SCRIPT.as_posix(): f"open({str(ran)!r}, 'w')\n".encode(),
+    }, env)
+    git(armed, "switch", "-q", "main", env=env)
+
+    lines = pull(armed, home, "merge", "-q", "topic-2")
+
+    assert lines == ["johnny-five hooks: not updated, this commit is not on origin/main"]
+    assert not ran.exists()
     assert tree(home) == before
 
 

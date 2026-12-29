@@ -5,11 +5,16 @@
 #
 # It says one line and never fails, because the merge is already done.
 
-# Only the default branch: a topic branch's hooks are not merged yet, and its
-# deploy script is not one to run unasked.
 default=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD) || default=origin/main
 [ "$(git symbolic-ref --quiet --short HEAD)" = "${default#origin/}" ] || exit 0
 git diff --quiet ORIG_HEAD HEAD -- setup/hooks && exit 0
+
+# A merge that was only made here was not reviewed, and neither was the deploy
+# script that came with it. So this is checked before that script runs.
+if ! git merge-base --is-ancestor HEAD "$default" 2>/dev/null; then
+    echo "johnny-five hooks: not updated, this commit is not on $default"
+    exit 0
+fi
 
 line="johnny-five hooks: not updated, no Python 3.9 or newer was found"
 for python in python python3; do

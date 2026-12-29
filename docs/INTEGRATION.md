@@ -79,7 +79,7 @@ For each file it says one of these:
 | `current` | The same bytes as the commit you have checked out | nothing |
 | `2 versions behind` | The same bytes as an older version in this repository's history | replaces it |
 | `missing` | A hook you have installed loads this file, and it is not there | installs it |
-| `locally modified, 4 lines differ` | No version in this repository's history has these bytes, so somebody edited it | leaves it alone |
+| `locally modified, 4 lines differ` | No version in this repository's history has these bytes, so somebody edited it. A version that only another branch has counts too, and the report names its commit. So does a file reached through a link, unless it is current | leaves it alone |
 | `not installed` | A hook this profile does not have | leaves it out |
 
 The exit code is 1 when a file is behind or missing, and still is after `--deploy`. It is 0 otherwise, also when files are locally modified, and 2 when the script could not do its work.
@@ -88,7 +88,7 @@ The exit code is 1 when a file is behind or missing, and still is after `--deplo
 - **To install a hook you do not have**, name it: `--deploy --profile claude --add tool-failure-tracker.js`, or `--add all`. The files it loads come with it. A hook runs only when your settings name it, and the script never edits settings.
 - **When a file a hook loads is locally modified**, the hook keeps its old version and the report says what it waits for. The new version might need something the modified file does not have.
 - **You can run it while sessions are open.** Each file is replaced in one step, and the files a hook loads arrive before the hook. What was replaced is kept in `backup-<date and time>` in the hooks folder. Windows does not let a script be replaced while it runs, so the deploy waits up to 15 seconds, then says which file it could not replace. Run it again.
-- **It deploys merged work only**: the committed files of the default branch, whatever `core.autocrlf` did to the working copies. The report works on any branch.
+- **It deploys merged work only.** Every open session runs the installed hooks, so the commit you have checked out must be on `origin/main`. The report works on any commit. Files are installed as they are committed, whatever `core.autocrlf` did to the working copies.
 - It only ever writes the files this repository ships. Your settings, `*.local.json` files and other people's hooks in the same folder stay as they are.
 
 ### After every pull
@@ -101,7 +101,7 @@ git config core.hooksPath "$(git rev-parse --show-toplevel)/.githooks"
 
 From then on, a pull or merge on the default branch that changes `setup/hooks/` runs `--deploy` and prints one line, for example `johnny-five hooks: claude 3 updated, 1 locally modified; codex 3 updated`. It cannot fail the pull. On other branches and in other worktrees it does nothing. A pull that rebases your own commits does not start it; run `--deploy` yourself then.
 
-Git uses that folder in place of `.git/hooks`, for this clone only. If you have hooks of your own there, copy `.githooks/post-merge` beside them instead. To switch it off: `git config --unset core.hooksPath`.
+Git uses that folder in place of `.git/hooks`, for this clone only, and runs whatever hooks are in it. So do not check out or merge a branch you do not trust in the main checkout. If you have hooks of your own there, copy `.githooks/post-merge` beside them instead. To switch it off: `git config --unset core.hooksPath`.
 
 ---
 

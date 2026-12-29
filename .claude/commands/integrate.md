@@ -177,7 +177,7 @@ If it exists with other servers, parse it as JSON, add only the `johnny-five` ke
 
 ### 4d. Install the hooks in `~/.claude/hooks/` (if 1e said anything but `current`)
 
-Run this from the checkout's default branch:
+Run this in a checkout of `main` that has no commits of its own:
 
 ```bash
 python setup/scripts/deploy_hooks.py --deploy --profile claude --add all

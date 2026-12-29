@@ -103,8 +103,10 @@ class Source:
         self.root = root
         self.commit: str = self._text("rev-parse", "--short", "HEAD")
         self.branch: str = self._text("symbolic-ref", "--quiet", "--short", "HEAD", optional=True)
-        remote: str = self._text("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", optional=True)
-        self.default_branch: str = remote.removeprefix("origin/") or "main"
+        self.published: str = (
+            self._text("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", optional=True) or "origin/main"
+        )
+        """The remote's default branch. What is on it was merged."""
         self.versions: dict[str, list[str]] = self._versions()
 
     def _git(self, *args: str, given: bytes = b"", optional: bool = False) -> bytes:
@@ -152,14 +154,22 @@ class Source:
         algorithm = "sha1" if len(next(iter(self.versions.values()))[0]) == 40 else "sha256"
         return hashlib.new(algorithm, b"blob %d\0" % len(content) + content).hexdigest()
 
+    def elsewhere(self, name: str, blob: str) -> str:
+        """The commit outside this history that made ``blob`` the content of ``name``, if there is one."""
+        commits = self._text("log", "--all", "--reverse", "--format=%h", f"--find-object={blob}", "--", f"{FOLDER}/{name}", optional=True)
+        return commits.partition("\n")[0]
+
+    def merged(self) -> bool:
+        """Whether the remote's default branch has every commit this checkout has."""
+        return self._text("rev-list", "--count", f"{self.published}..HEAD", optional=True) == "0"
+
     def notes(self) -> list[str]:
         """What the reader has to know about this checkout to trust the report."""
         notes: list[str] = []
         if self._text("--no-optional-locks", "status", "--porcelain", "--", FOLDER):
             notes.append(f"{FOLDER} has uncommitted changes. They are not compared and not deployed.")
-        newest = f"origin/{self.default_branch}"
-        if self._text("rev-list", "--count", f"HEAD..{newest}", "--", FOLDER, optional=True) not in ("", "0"):
-            notes.append(f"{newest} has newer hooks than this checkout, and a copy of those counts as locally modified here.")
+        if self._text("rev-list", "--count", f"HEAD..{self.published}", "--", FOLDER, optional=True) not in ("", "0"):
+            notes.append(f"{self.published} has newer hooks than this checkout, and a copy of those counts as locally modified here.")
         if self._text("rev-parse", "--is-shallow-repository") == "true":
             notes.append("This clone has no full history, so an older version counts as locally modified. Run: git fetch --unshallow")
         return notes
@@ -177,6 +187,12 @@ def _difference(installed: bytes, committed: bytes) -> str:
     return "1 line differs" if lines == 1 else f"{lines} lines differ"
 
 
+def _linked(hooks_dir: Path, name: str) -> bool:
+    """Whether ``name``, or the folder it is in, is a link. Then the file is kept in a place that is not ours to write."""
+    expected = os.path.join(os.path.realpath(hooks_dir), name)
+    return os.path.normcase(os.path.realpath(hooks_dir / name)) != os.path.normcase(expected)
+
+
 def check(source: Source, hooks_dir: Path) -> list[HookFile]:
     """The state of every shipped file in ``hooks_dir``, in the order they are installed."""
     installed: dict[str, bytes] = {
@@ -189,17 +205,19 @@ def check(source: Source, hooks_dir: Path) -> list[HookFile]:
 
     files: list[HookFile] = []
     for name, versions in source.versions.items():
-        if name not in installed:
-            if name in needed_by:
-                files.append(HookFile(name, MISSING, f"missing, and {needed_by[name]} needs it"))
-            else:
-                files.append(HookFile(name, ABSENT, "not installed"))
-            continue
-        found = source.blob_id(installed[name])
+        found = source.blob_id(installed[name]) if name in installed else ""
         if found == versions[0]:
             files.append(HookFile(name, CURRENT, "current", found))
+        elif _linked(hooks_dir, name):
+            files.append(HookFile(name, MODIFIED, "locally modified, reached through a link", found))
+        elif not found and name in needed_by:
+            files.append(HookFile(name, MISSING, f"missing, and {needed_by[name]} needs it"))
+        elif not found:
+            files.append(HookFile(name, ABSENT, "not installed"))
         elif found in versions:
             files.append(HookFile(name, BEHIND, f"{_count(versions.index(found), 'version')} behind", found))
+        elif commit := source.elsewhere(name, found):
+            files.append(HookFile(name, MODIFIED, f"locally modified, as in commit {commit}, which this branch does not have", found))
         else:
             difference = _difference(installed[name], source.content(name))
             files.append(HookFile(name, MODIFIED, f"locally modified, {difference}", found))
@@ -273,18 +291,12 @@ def _replace(path: Path, content: bytes, file: HookFile, source: Source, deadlin
         saved = file.backup / file.name
         saved.parent.mkdir(exist_ok=True)
         shutil.copy2(path, saved)
-        if source.blob_id(saved.read_bytes()) != file.found:
-            raise OSError("it changed while this ran")
         mode = stat.S_IMODE(path.stat().st_mode)
-    elif path.exists():
-        raise OSError("it appeared while this ran")
     if path.suffix == ".sh":
         mode |= 0o111
 
-    # A link keeps pointing where the user pointed it.
-    target = Path(os.path.realpath(path))
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fresh = target.with_name(f".{target.name}.{os.getpid()}.new")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fresh = path.with_name(f".{path.name}.{os.getpid()}.new")
     try:
         with fresh.open("wb") as stream:
             stream.write(content)
@@ -292,8 +304,11 @@ def _replace(path: Path, content: bytes, file: HookFile, source: Source, deadlin
             os.fsync(stream.fileno())
         fresh.chmod(mode)
         while True:
+            # Checked before each try, because the wait leaves time to edit the file.
+            if (source.blob_id(path.read_bytes()) if path.exists() else "") != file.found:
+                raise OSError("it changed while this ran")
             try:
-                os.replace(fresh, target)
+                os.replace(fresh, path)
                 return
             except PermissionError:
                 if time.monotonic() > deadline:
@@ -303,11 +318,10 @@ def _replace(path: Path, content: bytes, file: HookFile, source: Source, deadlin
         fresh.unlink(missing_ok=True)
 
 
-def require_default_branch(source: Source) -> None:
+def require_merged(source: Source) -> None:
     """Every session on the machine runs the installed hooks, so only merged ones are installed."""
-    if source.branch != source.default_branch:
-        where = f"on {source.branch}" if source.branch else "not on a branch"
-        raise DeployError(f"only {source.default_branch} is deployed, and {source.root} is {where}")
+    if not source.merged():
+        raise DeployError(f"only what is on {source.published} is deployed, and commit {source.commit} is not")
 
 
 def _brief(profile: str, files: list[HookFile]) -> str:
@@ -359,7 +373,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 def _run(args: argparse.Namespace) -> int:
     source = Source(Path(__file__).resolve().parents[2])
     if args.deploy:
-        require_default_branch(source)
+        require_merged(source)
     report: list[str] = [f"Hooks as committed in {source.commit} ({source.branch or 'no branch'})", ""]
     brief: list[str] = []
     everything: list[HookFile] = []

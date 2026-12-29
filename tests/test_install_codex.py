@@ -169,6 +169,18 @@ def test_install_leaves_a_locally_modified_hook_alone(tmp_path: Path) -> None:
     assert installer.verify() == [f"hook drift: {target}: locally modified, 1 line differs"]
 
 
+def test_a_hook_whose_file_cannot_be_installed_is_not_registered(tmp_path: Path) -> None:
+    installer = _installer(tmp_path)
+    hooks = tmp_path / ".codex" / "hooks"
+    hooks.mkdir(parents=True)
+    (hooks / "lib").write_bytes(b"a file where a folder belongs")
+
+    with pytest.raises(installer.error_type, match="j5-runtime.sh"):
+        installer.install()
+
+    assert not (tmp_path / ".codex" / "hooks.json").exists()
+
+
 def test_local_triggers_are_never_touched(tmp_path: Path) -> None:
     installer = _installer(tmp_path)
     installer.install()
@@ -204,16 +216,16 @@ def test_unmerged_hooks_are_not_installed(
     module = _load_installer_module()
 
     def refuse(source: Any) -> None:
-        raise module.deploy_hooks.DeployError("only main is deployed")
+        raise module.deploy_hooks.DeployError("not merged")
 
-    monkeypatch.setattr(module.deploy_hooks, "require_default_branch", refuse)
+    monkeypatch.setattr(module.deploy_hooks, "require_merged", refuse)
     monkeypatch.setattr(module, "_validate_canonical_source", lambda root: None)
     monkeypatch.setattr(module, "_validate_container_inventory", lambda: None)
     monkeypatch.setattr(module.Path, "home", lambda: tmp_path)
     monkeypatch.setattr(module.sys, "argv", ["install-codex.py", "--install"])
 
     assert module.main() == 2
-    assert "only main is deployed" in capsys.readouterr().err
+    assert "not merged" in capsys.readouterr().err
     assert not (tmp_path / ".codex").exists()
 
 

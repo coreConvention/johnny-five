@@ -186,7 +186,10 @@ class CodexInstaller:
 
         # All of them, because the manifest below registers all of them.
         source = deploy_hooks.Source(self.source_root)
-        for file in deploy_hooks.deploy(source, self.hooks_dir, add=deploy_hooks.HOOKS, dry_run=dry_run):
+        files = deploy_hooks.deploy(source, self.hooks_dir, add=deploy_hooks.HOOKS, dry_run=dry_run)
+        if not dry_run and (behind := [f"{file.name}: {file.text}" for file in files if file.behind]):
+            raise InstallerError(f"nothing was registered, because some hook files are not in place: {'; '.join(behind)}")
+        for file in files:
             if file.changed:
                 changes.append(f"write {self.hooks_dir / file.name}")
             elif file.state != deploy_hooks.CURRENT:
@@ -301,7 +304,7 @@ def main() -> int:
         _validate_canonical_source(source_root)
         _validate_container_inventory()
         if args.install:
-            deploy_hooks.require_default_branch(deploy_hooks.Source(source_root))
+            deploy_hooks.require_merged(deploy_hooks.Source(source_root))
         installer = CodexInstaller(home=Path.home(), source_root=source_root)
         if args.verify:
             errors = installer.verify()
