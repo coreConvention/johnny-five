@@ -1,0 +1,28 @@
+#!/bin/sh
+# Updates the installed hooks after a pull that changed setup/hooks (issue #67).
+# Git runs this only in a clone where it was switched on: see "Keeping installed
+# hooks current" in docs/INTEGRATION.md.
+#
+# It says one line and never fails, because the merge is already done.
+
+default=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD) || default=origin/main
+[ "$(git symbolic-ref --quiet --short HEAD)" = "${default#origin/}" ] || exit 0
+git diff --quiet ORIG_HEAD HEAD -- setup/hooks && exit 0
+
+# A merge that was only made here was not reviewed, and neither was the deploy
+# script that came with it. So this is checked before that script runs.
+if ! git merge-base --is-ancestor HEAD "$default" 2>/dev/null; then
+    echo "johnny-five hooks: not updated, this commit is not on $default"
+    exit 0
+fi
+
+line="johnny-five hooks: not updated, no Python 3.9 or newer was found"
+for python in python python3; do
+    # On Windows either name can be a stub that only opens the Store.
+    "$python" -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1 || continue
+    line=$("$python" setup/scripts/deploy_hooks.py --deploy --brief 2>/dev/null </dev/null)
+    [ -n "$line" ] || line="johnny-five hooks: the deploy failed. See: python setup/scripts/deploy_hooks.py"
+    break
+done
+echo "$line"
+exit 0

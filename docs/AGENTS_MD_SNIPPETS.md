@@ -11,6 +11,8 @@ python setup\scripts\install-codex.py --dry-run
 python setup\scripts\install-codex.py --install
 ```
 
+That also installs and registers the hooks. To check and update the hook files after that, use `python setup\scripts\deploy_hooks.py`: see [Keeping installed hooks current](INTEGRATION.md#keeping-installed-hooks-current).
+
 The block establishes these invariants:
 
 - Johnny-Five is the primary persistent memory store.

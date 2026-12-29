@@ -270,22 +270,14 @@ def test_integration_documentation_local_links_resolve(document: Path) -> None:
         assert (document.parent / target).resolve().exists(), f"broken link in {document}: {link}"
 
 
-# A hook copied without the runtime library it loads exits 0 and prints nothing,
-# so an install that follows such steps fails silently (issue #62).
+# A hook installed without the runtime library it loads exits 0 and prints nothing,
+# so an install that leaves it out fails silently (issue #62). deploy_hooks.py
+# installs both, and is the only way the documentation gives (issue #67).
 
-_HOOK_COPY = re.compile(
-    r"^\s*cp\s+(?P<sources>setup/hooks/\S+(?:\s+setup/hooks/\S+)*)\s+(?P<dest>~/\.claude/hooks\S*)\s*$",
-    re.MULTILINE,
-)
-
-
-def _files_a_document_installs(text: str) -> set[str]:
-    """Paths under the hooks directory that the document's `cp` lines create."""
+def _hooks_a_document_installs(text: str) -> set[str]:
     installed: set[str] = set()
-    for match in _HOOK_COPY.finditer(text):
-        folder = match["dest"].removeprefix("~/.claude/hooks").strip("/")
-        for source in match["sources"].split():
-            installed.add("/".join(part for part in (folder, Path(source).name) if part))
+    for names in re.findall(r"^\s*python setup/scripts/deploy_hooks\.py --deploy .*--add (.+)$", text, re.MULTILINE):
+        installed.update(HOOK_FILES if names == "all" else names.split())
     return installed
 
 
@@ -312,19 +304,23 @@ def test_every_hook_loads_a_runtime_library_that_exists(hook_name: str) -> None:
         assert (HOOKS_DIR / name).is_file()
 
 
-def test_the_manual_install_steps_are_read_as_installing_hooks() -> None:
-    installed = _files_a_document_installs((ROOT / "docs" / "INTEGRATION.md").read_text(encoding="utf-8"))
+@pytest.mark.parametrize("hook_name", HOOK_FILES)
+def test_a_hook_is_installed_with_what_it_loads(hook_name: str) -> None:
+    from tests.test_deploy_hooks import load
 
-    assert set(HOOK_FILES) <= installed
+    assert set(load().parts_of(hook_name)) == _files_a_hook_loads(HOOKS_DIR / hook_name)
+
+
+@pytest.mark.parametrize("document", ["docs/INTEGRATION.md", ".claude/commands/integrate.md"])
+def test_the_documented_steps_install_every_hook(document: str) -> None:
+    installed = _hooks_a_document_installs((ROOT / document).read_text(encoding="utf-8"))
+
+    assert installed == set(HOOK_FILES)
 
 
 @pytest.mark.parametrize("document", DOCUMENTATION_FILES, ids=lambda path: path.name)
-def test_documented_hook_install_copies_what_the_hooks_load(document: Path) -> None:
-    installed = _files_a_document_installs(document.read_text(encoding="utf-8"))
-
-    for hook_name in sorted(installed & set(HOOK_FILES)):
-        missing = _files_a_hook_loads(HOOKS_DIR / hook_name) - installed
-        assert not missing, f"{document.name} installs {hook_name} without {sorted(missing)}"
+def test_no_document_copies_hooks_by_hand(document: Path) -> None:
+    assert re.findall(r"^.*\bcp\b.*setup/hooks/.*$", document.read_text(encoding="utf-8"), re.MULTILINE) == []
 
 
 def test_stop_hook_emits_valid_block_json(tmp_path: Path) -> None:

@@ -307,7 +307,7 @@ If any step fails, the restore is incomplete. Don't trust silent success.
 ## What's NOT backed up by these scripts
 
 - `~/.claude/CLAUDE.md` (your global instructions) — backup separately
-- `~/.claude/hooks/*.sh` — these come from the J5 repo, restore by re-cloning
+- `~/.claude/hooks/` — the hooks come from the J5 repo: clone it and run `python setup/scripts/deploy_hooks.py --deploy --profile claude --add all`. Back up your own `*.local.json` files there separately
 - `~/.claude/settings.json` — backup separately; small file, easy to git
 - Per-project `.claude/memory/lessons.md` if you use file-based backup of lessons — this lives in your project repo and should be tracked there
 

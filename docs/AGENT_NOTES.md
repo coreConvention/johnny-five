@@ -60,6 +60,8 @@ After 3 identical tool failures in a session, the `tool-failure-tracker.js` Post
 
 If a hook isn't firing: `cat ~/.claude/settings.json | jq '.hooks'` to verify it's registered. The `~/.claude/hooks/` files must be `chmod +x`. `user-prompt-correction.sh` and `memory-context-inject.sh` only start Node on the `.js` file of the same name beside them.
 
+These are copies. Merging a change to `setup/hooks/` does not update them. `python setup/scripts/deploy_hooks.py` says which are behind, and `--deploy` updates them. Do not copy hooks by hand: that is how somebody's edits get lost. See [Keeping installed hooks current](INTEGRATION.md#keeping-installed-hooks-current).
+
 ## Pre-compaction: how to do it right
 
 The prompt-type hook fires first and tells you to call `memory_store`. The command-type hook fires after and verifies. If you stored rich state, the command hook is a no-op. If you didn't, it writes a mechanical floor.
