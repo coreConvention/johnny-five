@@ -173,7 +173,7 @@ def _days_since(dt: datetime | str | None) -> float:
 # point at which mempalace's LoCoMo R@10 jumps from 60% → 89%).
 # ---------------------------------------------------------------------------
 
-_TOKEN_PATTERN = re.compile(r"[a-zA-Z][a-zA-Z0-9_]{2,}")
+_TOKEN_PATTERN = re.compile(r"[^\W_]\w{2,}|[^\W_]?\d\w?")
 
 
 def tokenize(text: str) -> set[str]:
@@ -181,8 +181,11 @@ def tokenize(text: str) -> set[str]:
 
     Rules
     -----
-    - Tokens are runs of alphanumerics+underscore starting with a letter.
-    - Minimum length 3 characters (e.g. ``"py"`` is dropped, ``"pyd"`` kept).
+    - Tokens are runs of letters, digits and underscores, without a leading
+      underscore.
+    - Minimum length 3 characters (e.g. ``"py"`` is dropped, ``"pyd"`` kept),
+      or shorter with a digit in it: an issue number or ``v2`` is often the one
+      word that says which memory is meant.
     - Lowercased; stopwords removed.
     - Underscores are preserved so snake_case identifiers survive as single
       tokens (``memory_store`` is one token, not two).

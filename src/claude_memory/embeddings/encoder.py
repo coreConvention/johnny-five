@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -14,6 +15,9 @@ _DEFAULT_MODEL = "all-MiniLM-L6-v2"
 # Size and overlap of the windows encode_pieces() cuts, in tokens (issue #91).
 _PIECE_TOKENS: int = 128
 _PIECE_OVERLAP: int = 24
+
+# How many are encoded before another thread gets its turn.
+_PIECES_AT_ONCE: int = 8
 
 
 class EmbeddingEncoder:
@@ -98,9 +102,15 @@ class EmbeddingEncoder:
         so a short memory costs nothing extra. The windows are shorter than the
         model allows, because a vector of one point is closer to a question
         about that point than a vector of several.
+
+        Also empty for a model that reads a text of any length, and for one whose
+        tokenizer cannot say where in the text each token is. Memories are then
+        searched by what :meth:`encode` reads.
         """
         model = self._load_model()
-        tokenizer = model.tokenizer
+        tokenizer = getattr(model, "tokenizer", None)
+        if not getattr(tokenizer, "is_fast", False) or model.max_seq_length is None:
+            return []
         with self._encode_lock:
             spans: list[tuple[int, int]] = tokenizer(
                 text,
@@ -118,8 +128,18 @@ class EmbeddingEncoder:
                 text[spans[start][0]:spans[min(start + size, len(spans)) - 1][1]]
                 for start in range(0, len(spans) - (size - step), step)
             ]
-            embeddings = model.encode(pieces, normalize_embeddings=True)
-        return embeddings.tolist()  # type: ignore[union-attr]
+        vectors: list[list[float]] = []
+        for start in range(0, len(pieces), _PIECES_AT_ONCE):
+            with self._encode_lock:
+                embeddings = model.encode(
+                    pieces[start:start + _PIECES_AT_ONCE], normalize_embeddings=True,
+                )
+            vectors.extend(embeddings.tolist())  # type: ignore[union-attr]
+            # A lock goes to whoever asks first, which is this thread again unless
+            # it pauses. Memories are indexed in the background, and a search must
+            # not wait for all of a long one.
+            time.sleep(0.001)
+        return vectors
 
     def encode_batch(self, texts: list[str]) -> list[list[float]]:
         """Encode multiple texts in one call (batched for efficiency).

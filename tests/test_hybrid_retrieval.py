@@ -112,6 +112,12 @@ class TestTokenize:
         assert "ccc" in result
         assert "dddd" in result
 
+    def test_keeps_numbers_however_short(self) -> None:
+        assert tokenize("fixed in #42, v2 of 7") == {"fixed", "42", "v2", "7"}
+
+    def test_a_leading_underscore_does_not_hide_the_name(self) -> None:
+        assert tokenize("_load_model") == tokenize("load_model")
+
     def test_preserves_underscores(self) -> None:
         """Snake_case identifiers stay as single tokens."""
         result: set[str] = tokenize("memory_store and memory_recall use snake_case")

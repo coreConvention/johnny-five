@@ -52,7 +52,6 @@ def _add(
     record.access_count = access_count
     record.project_dir = PROJECT
     insert_memory(conn, record, embedding)
-    conn.commit()  # sqlite-vec keeps a statement open until then, which blocks a search
 
 
 def _ids(conn: sqlite3.Connection, query: str, **kwargs: Any) -> list[str]:
@@ -102,6 +101,7 @@ async def test_the_search_tool_puts_the_match_first(
 ) -> None:
     _add(conn, "described", "grease the crane", _near(9, 0.9), importance=3.0)
     _add(conn, "important", "something else", _near(9, 2.5), importance=10.0, access_count=1000)
+    conn.commit()  # the tool opens a connection of its own
     if scale is not None:
         monkeypatch.setenv("MEMORY_SEARCH_PRIOR_SCALE", scale)
     monkeypatch.setattr(
@@ -133,6 +133,11 @@ class TestRareWords:
 
     def test_one_rare_word_beats_two_common_ones(self, corpus: sqlite3.Connection) -> None:
         assert _ids(corpus, "harbour project ts2339", weights=ScoringWeights(kappa=1.0))[0] == "code"
+
+    def test_a_number_finds_the_memory_that_has_it(self, conn: sqlite3.Connection) -> None:
+        _add(conn, "ticket", "ticket 42 is about the crane", importance=3.0)
+        _add(conn, "important", "something else", importance=6.0)
+        assert _ids(conn, "42", top_k=1, weights=ScoringWeights(kappa=0.3)) == ["ticket"]
 
     def test_the_overlap_stays_between_none_and_all(self) -> None:
         record = _make_record("m", tags=[])

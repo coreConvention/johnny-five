@@ -79,23 +79,20 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0(
 -- memories_vec stays one vector per memory: near-duplicate detection and the
 -- graph compare whole memories, and one shared paragraph must not merge two.
 --
--- The ids are whole numbers because a search hands sqlite-vec the ids it may
--- return: tens of thousands, which take it ten times as long to look up as text.
--- memories_indexed says which memories are done, short ones without any piece
--- included.
+-- This is an ordinary table on purpose. sqlite-vec compares a query with every
+-- vector it holds, so a vec0 table would be no faster here, and a trigger that
+-- touches one fails on a connection without the extension: any script that
+-- updates or deletes a memory with plain SQLite would stop working.
 CREATE TABLE IF NOT EXISTS memory_pieces (
     id        INTEGER PRIMARY KEY,
-    memory_id TEXT NOT NULL
+    memory_id TEXT NOT NULL,
+    embedding BLOB NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_memory_pieces_memory_id
     ON memory_pieces (memory_id);
 
-CREATE VIRTUAL TABLE IF NOT EXISTS memory_pieces_vec USING vec0(
-    id INTEGER PRIMARY KEY,
-    embedding float[{embedding_dim}]
-);
-
+-- The memories that are done, short ones without any piece included.
 CREATE TABLE IF NOT EXISTS memories_indexed (
     memory_id TEXT PRIMARY KEY
 );
@@ -103,10 +100,11 @@ CREATE TABLE IF NOT EXISTS memories_indexed (
 -- Triggers, not callers, drop a memory's pieces when its text changes or it is
 -- deleted. A script that knows only the older tables then cannot leave vectors
 -- of removed text behind, and the server's next start indexes the new text.
--- The vectors go one by one: sqlite-vec looks up ``id = ?`` directly, but reads
--- its whole table for ``id IN (SELECT ...)``, 50 times slower per memory.
-CREATE TRIGGER IF NOT EXISTS memory_pieces_ad AFTER DELETE ON memory_pieces BEGIN
-    DELETE FROM memory_pieces_vec WHERE id = OLD.id;
+-- The one on INSERT is for INSERT OR REPLACE, which removes the old row without
+-- running a DELETE trigger.
+CREATE TRIGGER IF NOT EXISTS memories_pieces_ai AFTER INSERT ON memories BEGIN
+    DELETE FROM memory_pieces WHERE memory_id = NEW.id;
+    DELETE FROM memories_indexed WHERE memory_id = NEW.id;
 END;
 
 CREATE TRIGGER IF NOT EXISTS memories_pieces_ad AFTER DELETE ON memories BEGIN

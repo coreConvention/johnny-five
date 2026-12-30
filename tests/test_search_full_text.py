@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import re
 import sqlite3
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -92,11 +93,11 @@ def _add(
         replace_pieces(conn, id, pieces)
 
 
-def _stored(conn: sqlite3.Connection) -> tuple[int, int, int]:
-    """Rows in the three tables that hold pieces."""
+def _stored(conn: sqlite3.Connection) -> tuple[int, int]:
+    """How many pieces are stored, and how many memories count as done."""
     return tuple(  # type: ignore[return-value]
         conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]  # noqa: S608
-        for table in ("memory_pieces", "memory_pieces_vec", "memories_indexed")
+        for table in ("memory_pieces", "memories_indexed")
     )
 
 
@@ -183,30 +184,56 @@ class TestPiecesFollowTheText:
         _add(conn, "gone", [_unit(0), _unit(1)])
         _add(conn, "stays", [_unit(2)])
         delete_memory(conn, "gone")
-        assert _stored(conn) == (1, 1, 1)
+        assert _stored(conn) == (1, 1)
 
     def test_a_writer_that_knows_nothing_of_pieces_leaves_none_behind(self, conn: sqlite3.Connection) -> None:
         _add(conn, "m", [_unit(0), _unit(1)])
         update_memory(conn, "m", content="another text")
-        assert _stored(conn) == (0, 0, 0)
+        assert _stored(conn) == (0, 0)
+        assert memories_to_index(conn, 10) == [("m", "another text")]
+
+    def test_a_script_without_the_vector_extension_can_still_write(
+        self, conn: sqlite3.Connection, tmp_path: Path,
+    ) -> None:
+        for id in ("changed", "deleted", "stays"):
+            _add(conn, id, [_unit(0), _unit(1)])
+        conn.commit()
+
+        plain = sqlite3.connect(tmp_path / "vec.db")
+        plain.execute("UPDATE memories SET content = 'another text' WHERE id = 'changed'")
+        plain.execute("DELETE FROM memories WHERE id = 'deleted'")
+        plain.commit()
+        plain.close()
+
+        assert [id for id, _ in search_pieces(conn, _unit(0), top_k=5)] == ["stays"]
+        assert _stored(conn) == (2, 1)
+
+    def test_replacing_the_row_removes_them(self, conn: sqlite3.Connection) -> None:
+        # INSERT OR REPLACE deletes the old row without running a DELETE trigger.
+        _add(conn, "m", [_unit(0), _unit(1)])
+        conn.execute(
+            "INSERT OR REPLACE INTO memories (id, content, type, created_at, updated_at, last_accessed) "
+            "SELECT id, 'another text', type, created_at, updated_at, last_accessed FROM memories",
+        )
+        assert _stored(conn) == (0, 0)
         assert memories_to_index(conn, 10) == [("m", "another text")]
 
     def test_other_changes_keep_them(self, conn: sqlite3.Connection) -> None:
         _add(conn, "m", [_unit(0), _unit(1)])
         update_memory(conn, "m", importance=9.0, tier="cold", content="unrelated")
-        assert _stored(conn) == (2, 2, 1)
+        assert _stored(conn) == (2, 1)
 
     def test_storing_again_replaces_them(self, conn: sqlite3.Connection) -> None:
         _add(conn, "m", [_unit(0), _unit(1), _unit(2)])
         replace_pieces(conn, "m", [_unit(3)])
-        assert _stored(conn) == (1, 1, 1)
+        assert _stored(conn) == (1, 1)
         assert [id for id, _ in search_pieces(conn, _unit(3), top_k=1)] == ["m"]
 
     def test_a_merge_stores_the_pieces_of_the_merged_text(self, conn: sqlite3.Connection) -> None:
         encoder = TopicEncoder()
         store = {"type": "lesson", "tags": [], "project_dir": PROJECT, "importance": 5.0}
         first = store_with_dedup(conn, encoder, content="about clocks", **store)  # type: ignore[arg-type]
-        assert _stored(conn) == (0, 0, 1)
+        assert _stored(conn) == (0, 1)
         store_with_dedup(conn, encoder, content="clocks again\nand boats", **store)  # type: ignore[arg-type]
 
         merged = get_memory(conn, first.memory_id)
@@ -252,7 +279,7 @@ class TestIndexingWaitingMemories:
 
         index_waiting_memories(conn, BusyEncoder())  # type: ignore[arg-type]
 
-        assert _stored(conn) == (0, 0, 0)
+        assert _stored(conn) == (0, 0)
         assert memories_to_index(conn, 10) == [("changed", "new\nboats")]
 
 
@@ -282,13 +309,19 @@ class TestServerStart:
 class WordModel:
     """A model whose tokens are words, so a test can count them."""
 
-    max_seq_length: int = 12
+    max_seq_length: int | None = 12
 
     def __init__(self) -> None:
-        self.read: list[str] = []
-        self.tokenizer = self._Tokenizer()
+        self.calls: list[list[str]] = []
+        self.tokenizer: object = self._Tokenizer()
+
+    @property
+    def read(self) -> list[str]:
+        return [text for texts in self.calls for text in texts]
 
     class _Tokenizer:
+        is_fast: bool = True
+
         def __call__(self, text: str, **_: object) -> dict:
             return {"offset_mapping": [m.span() for m in re.finditer(r"\S+", text)]}
 
@@ -296,7 +329,7 @@ class WordModel:
             return 2
 
     def encode(self, texts: list[str], normalize_embeddings: bool) -> SimpleNamespace:
-        self.read = texts
+        self.calls.append(texts)
         return SimpleNamespace(tolist=lambda: [[float(len(t.split()))] for t in texts])
 
 
@@ -324,6 +357,40 @@ class TestCuttingTheText:
         for before, after in zip(pieces, pieces[1:]):
             assert before[-2:] == after[:2]
             assert len(after) > 2, "a last piece that repeats the one before it adds nothing"
+
+    def test_each_piece_gets_its_own_vector_in_order(self, model: WordModel) -> None:
+        vectors = EmbeddingEncoder().encode_pieces(" ".join(["w"] * 100))
+        assert vectors == [[float(len(piece.split()))] for piece in model.read]
+        assert len(vectors) == 25
+
+    def test_a_search_can_go_between_the_pieces_of_a_long_memory(
+        self, model: WordModel, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        encoder = EmbeddingEncoder()
+        searched: list[int] = []  # how much had been encoded when each search got through
+
+        def pause(_: float) -> None:
+            before: int = len(model.read)
+            search = threading.Thread(target=lambda: encoder.encode("a question"))
+            search.start()
+            search.join(timeout=5)
+            assert not search.is_alive(), "the search waits for the whole memory"
+            searched.append(before)
+
+        monkeypatch.setattr(encoder_module.time, "sleep", pause)
+        encoder.encode_pieces(" ".join(["w"] * 100))
+        assert len(searched) > 1
+        assert max(len(texts) for texts in model.calls if isinstance(texts, list)) <= 8
+
+    @pytest.mark.parametrize("kind", ["not-fast", "no-tokenizer", "no-limit"])
+    def test_a_model_it_cannot_cut_for_still_stores_memories(self, model: WordModel, kind: str) -> None:
+        if kind == "not-fast":
+            model.tokenizer = object()  # not even callable, like sentence-transformers' own
+        elif kind == "no-tokenizer":
+            del model.tokenizer
+        else:
+            model.max_seq_length = None
+        assert EmbeddingEncoder().encode_pieces(" ".join(["w"] * 100)) == []
 
 
 # ── Words ────────────────────────────────────────────────────────────────
@@ -361,6 +428,13 @@ class TestFullTextQuery:
     def test_punctuation_alone_finds_nothing_and_does_not_fail(self, corpus: sqlite3.Connection, query: str) -> None:
         assert search_fts(corpus, query) == []
 
-    @pytest.mark.parametrize("query", ['crane"', "crane AND", "NOT crane", "NEAR(crane)", "crane*", "content:crane", "/crane/"])
+    @pytest.mark.parametrize("query", ["hinges/crane", "crane.txt", "missing-crane", "a@crane", "crane\u2019s"])
+    def test_words_joined_by_punctuation_each_count(self, corpus: sqlite3.Connection, query: str) -> None:
+        assert "both" in [id for id, _ in search_fts(corpus, query)]
+
+    @pytest.mark.parametrize("query", [
+        'crane"', "crane AND", "NOT crane", "NEAR(crane)", "crane*", "content:crane", "/crane/",
+        "crane\0more", "\0crane", "crane \ud800",
+    ])
     def test_query_syntax_is_read_as_plain_words(self, corpus: sqlite3.Connection, query: str) -> None:
         assert "both" in [id for id, _ in search_fts(corpus, query)]

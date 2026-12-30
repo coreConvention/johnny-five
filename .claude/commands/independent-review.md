@@ -54,7 +54,12 @@ codex exec --ignore-user-config --ephemeral --disable apps --disable hooks --dis
   -m <model> -c model_reasoning_effort=high -o <answer file> - < <prompt file>
 ```
 
-On Windows add `-c 'windows.sandbox="elevated"'`. The first line keeps your MCP servers, connected
+On Windows add `-c 'windows.sandbox="elevated"'`, and set `TEMP`, `TMP` and `TMPDIR` for this command to
+a new, empty folder outside the repository. Codex first gives the sandbox access to every file in the
+temp folder; with the normal one that can take longer than its limit, and then no command in the
+review returns any output.
+
+The first line keeps your MCP servers, connected
 apps, hooks and plugins out of the review: with them the reviewer can act in your accounts and
 read notes the author left. A launcher of your own works too, if it does the same.
 

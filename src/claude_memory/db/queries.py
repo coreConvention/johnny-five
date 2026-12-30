@@ -8,6 +8,7 @@ import math
 import re
 import sqlite3
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -44,27 +45,41 @@ class MemoryRecord:
 # ── Helpers ──────────────────────────────────────────────────────────────
 
 
+def _register_once(
+    conn: sqlite3.Connection, name: str, arguments: int, function: Callable[..., object],
+) -> None:
+    """Add a deterministic SQL function to *conn*, unless it has it already.
+
+    SQLite refuses to replace a function while a statement is open, and the
+    vector and full-text tables keep one open until their writes are committed.
+    One search needs the same function several times.
+    """
+    known = conn.execute("SELECT 1 FROM pragma_function_list WHERE name = ?", (name,)).fetchall()
+    if not known:
+        conn.create_function(name, arguments, function, deterministic=True)
+
+
 def _register_read_scope_function(conn: sqlite3.Connection) -> None:
     """Register canonical project-scope matching for scoped SQL queries."""
-    conn.create_function(
+    _register_once(
+        conn,
         "j5_read_scope_compatible",
         2,
         lambda record_scope, requested_scope: int(
             is_read_scope_compatible(record_scope, requested_scope)
         ),
-        deterministic=True,
     )
 
 
 def _register_recall_scope_function(conn: sqlite3.Connection) -> None:
     """Register global-or-canonical-project matching for recall queries."""
-    conn.create_function(
+    _register_once(
+        conn,
         "j5_recall_scope_compatible",
         2,
         lambda record_scope, requested_scope: int(
             is_recall_scope_compatible(record_scope, requested_scope)
         ),
-        deterministic=True,
     )
 
 
@@ -87,20 +102,18 @@ def _utc_microseconds(value: object) -> int | None:
 
 def _register_utc_microseconds_function(conn: sqlite3.Connection) -> None:
     """Register ``j5_utc_microseconds(text)`` for exact instant ordering."""
-    conn.create_function(
-        "j5_utc_microseconds", 1, _utc_microseconds, deterministic=True,
-    )
+    _register_once(conn, "j5_utc_microseconds", 1, _utc_microseconds)
 
 
 def _register_recall_fts_scope_function(conn: sqlite3.Connection) -> None:
     """Register the recall predicate under an FTS-specific SQLite name."""
-    conn.create_function(
+    _register_once(
+        conn,
         "j5_recall_fts_scope_compatible",
         2,
         lambda record_scope, requested_scope: int(
             is_recall_scope_compatible(record_scope, requested_scope)
         ),
-        deterministic=True,
     )
 
 
@@ -264,19 +277,15 @@ def delete_memory(conn: sqlite3.Connection, id: str) -> None:
 
 # ── Search ───────────────────────────────────────────────────────────────
 
-# Characters that have special meaning in FTS5 query syntax.
-_FTS5_SPECIAL_CHARS = re.compile(r'["\(\)\*\+\-\:\^\{\}\?]')
-
-
 _FTS_MAX_WORDS: int = 40
 
 
 def _sanitize_fts_query(query: str) -> str:
     """Turn a user-provided string into an FTS5 MATCH clause that is safe to run.
 
-    Strips characters with special FTS5 meaning and wraps each remaining
-    token in double quotes so it is treated as a literal term.  Returns an
-    empty string if no usable tokens remain.
+    Only runs of letters, digits and underscores are kept, each in double
+    quotes, so nothing in the text can be read as query syntax. Returns an
+    empty string if there are none.
 
     The terms are joined with ``OR``. FTS5 reads terms with nothing between
     them as ``AND``, so a query written as a sentence matched only a memory
@@ -288,9 +297,10 @@ def _sanitize_fts_query(query: str) -> str:
     whole note as its query, and with a thousand words nearly every memory
     matches and has to be ranked, which took over a second.
     """
-    words: list[str] = _FTS5_SPECIAL_CHARS.sub(" ", query).split()
-    # Punctuation alone matches nothing, so it must not take up one of the places.
-    words = [word for word in dict.fromkeys(words) if any(c.isalnum() for c in word)]
+    # An underscore alone matches nothing, so it must not take up one of the places.
+    words: list[str] = [
+        word for word in dict.fromkeys(re.findall(r"\w+", query)) if word.strip("_")
+    ]
     telling: list[str] = [word for word in words if word.lower() not in STOP_WORDS]
     return " OR ".join(f'"{word}"' for word in (telling or words)[:_FTS_MAX_WORDS])
 
@@ -514,8 +524,13 @@ def search_vec(
 
 # ── Pieces of long memories (issue #91) ──────────────────────────────────
 
-# The most neighbours sqlite-vec returns for one query.
-_VEC0_MAX_K: int = 4096
+def _vector_blob(embedding: list[float]) -> bytes:
+    """*embedding* in sqlite-vec's binary form.
+
+    ``vec_distance_L2`` reads its arguments again for every row, and reading 384
+    numbers from JSON takes longer than comparing them.
+    """
+    return struct.pack(f"{len(embedding)}f", *embedding)
 
 
 def replace_pieces(
@@ -529,16 +544,11 @@ def replace_pieces(
     Call it after writing the content, in the same transaction, because the
     triggers in :mod:`claude_memory.db.schema` drop the old pieces on that write.
     """
-    # A trigger deletes their vectors.
     conn.execute("DELETE FROM memory_pieces WHERE memory_id = ?", (memory_id,))
-    for piece in pieces:
-        piece_id: int | None = conn.execute(
-            "INSERT INTO memory_pieces (memory_id) VALUES (?)", (memory_id,),
-        ).lastrowid
-        conn.execute(
-            "INSERT INTO memory_pieces_vec (id, embedding) VALUES (?, ?)",
-            (piece_id, json.dumps(piece)),
-        )
+    conn.executemany(
+        "INSERT INTO memory_pieces (memory_id, embedding) VALUES (?, ?)",
+        [(memory_id, _vector_blob(piece)) for piece in pieces],
+    )
     conn.execute(
         "INSERT OR IGNORE INTO memories_indexed (memory_id) VALUES (?)", (memory_id,),
     )
@@ -566,49 +576,25 @@ def search_pieces(
     recall_scope: bool = False,
     required_tags: list[str] | None = None,
 ) -> list[tuple[str, float]]:
-    """Like :func:`search_vec`, scoring each memory by its closest piece.
-
-    Returns up to *top_k* different memories. Several pieces of one memory can
-    be near the query, so the engine is asked for more pieces until enough
-    memories are among them or there are no more pieces.
-    """
-    if conn.execute("SELECT 1 FROM memory_pieces LIMIT 1").fetchone() is None:
-        return []
-
+    """Like :func:`search_vec`, scoring each memory by its closest piece."""
     where_clause, params = _eligible_memories(
         conn, project_dir, recall_scope, required_tags,
     )
-    vector: str = json.dumps(embedding)
-    limit: int = min(top_k * 4, _VEC0_MAX_K)
-    while True:
-        rows = conn.execute(
-            f"""\
-            WITH near AS MATERIALIZED (
-                SELECT id, distance
-                FROM memory_pieces_vec
-                WHERE embedding MATCH ?
-                  AND id IN (
-                    SELECT id FROM memory_pieces
-                    WHERE memory_id IN (SELECT id FROM memories WHERE {where_clause})
-                  )
-                ORDER BY distance
-                LIMIT ?
-            )
-            SELECT p.memory_id, near.distance
-            FROM near JOIN memory_pieces AS p ON p.id = near.id
-            ORDER BY near.distance
-            """,  # noqa: S608 — see search_vec
-            (vector, *params, limit),
-        ).fetchall()
-        closest: dict[str, float] = {}
-        for row in rows:  # nearest first, so the first piece seen is the best
-            closest.setdefault(row["memory_id"], row["distance"])
-        if len(closest) >= top_k or len(rows) < limit or limit == _VEC0_MAX_K:
-            return [
-                (memory_id, _l2_to_cosine_distance(distance))
-                for memory_id, distance in list(closest.items())[:top_k]
-            ]
-        limit = min(limit * 2, _VEC0_MAX_K)
+    rows = conn.execute(
+        f"""\
+        SELECT memory_id, MIN(vec_distance_L2(embedding, ?)) AS distance
+        FROM memory_pieces
+        WHERE memory_id IN (SELECT id FROM memories WHERE {where_clause})
+        GROUP BY memory_id
+        ORDER BY distance
+        LIMIT ?
+        """,  # noqa: S608 — see search_vec
+        (_vector_blob(embedding), *params, top_k),
+    ).fetchall()
+    return [
+        (row["memory_id"], _l2_to_cosine_distance(row["distance"]))
+        for row in rows
+    ]
 
 
 def closest_distances(
@@ -617,18 +603,16 @@ def closest_distances(
     memory_ids: list[str],
 ) -> dict[str, float]:
     """Cosine distance from *embedding* to the closest part of each memory."""
-    # Binary, because this function reads its arguments again for every row, and
-    # reading 384 numbers from JSON takes longer than comparing them.
-    vector: bytes = struct.pack(f"{len(embedding)}f", *embedding)
+    vector: bytes = _vector_blob(embedding)
     ids: str = json.dumps(memory_ids)
     rows = conn.execute(
         """\
         SELECT v.id AS memory_id, vec_distance_L2(v.embedding, ?) AS distance
         FROM json_each(?) AS wanted CROSS JOIN memories_vec AS v ON v.id = wanted.value
         UNION ALL
-        SELECT p.memory_id, vec_distance_L2(v.embedding, ?)
-        FROM memory_pieces AS p JOIN memory_pieces_vec AS v ON v.id = p.id
-        WHERE p.memory_id IN (SELECT value FROM json_each(?))
+        SELECT memory_id, vec_distance_L2(embedding, ?)
+        FROM memory_pieces
+        WHERE memory_id IN (SELECT value FROM json_each(?))
         """,
         (vector, ids, vector, ids),
     ).fetchall()

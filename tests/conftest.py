@@ -213,21 +213,15 @@ CREATE TABLE IF NOT EXISTS memories_vec (
     embedding TEXT
 );
 
--- Pieces of long memories; the vec0 table is a regular one here too
+-- Pieces of long memories
 CREATE TABLE IF NOT EXISTS memory_pieces (
     id        INTEGER PRIMARY KEY,
-    memory_id TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS memory_pieces_vec (
-    id INTEGER PRIMARY KEY,
-    embedding TEXT
+    memory_id TEXT NOT NULL,
+    embedding BLOB NOT NULL
 );
 CREATE TABLE IF NOT EXISTS memories_indexed (
     memory_id TEXT PRIMARY KEY
 );
-CREATE TRIGGER IF NOT EXISTS memory_pieces_ad AFTER DELETE ON memory_pieces BEGIN
-    DELETE FROM memory_pieces_vec WHERE id = OLD.id;
-END;
 
 -- Indexes (same as production)
 CREATE INDEX IF NOT EXISTS idx_memories_type_importance

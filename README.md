@@ -295,7 +295,7 @@ An older MCP server refuses the unknown argument outright and writes nothing.)
 
 ### Multi-Signal Retrieval
 
-Every search combines five signals into a composite score, at most 1.30:
+Every search combines five signals into a composite score, at most 1.30 with the default weights:
 
 | Signal | `memory_recall` | `memory_search` | Description |
 |--------|--------|--------|-------------|
@@ -305,13 +305,13 @@ Every search combines five signals into a composite score, at most 1.30:
 | Frequency | 0.10 | 0.02 | Log-scaled access count |
 | Importance | 0.25 | 0.05 | User-assigned score (0-10), decays daily at 0.995x |
 
-Session start (`memory_recall`) uses the configured weights as they are: it often has little to match on, so what is recent and important matters. In `memory_search` someone asked for something, so the match decides. `MEMORY_SEARCH_PRIOR_SCALE` (default 0.2) is the share of the last three weights that a search keeps; the rest moves to the first two, and the total stays 1.30.
+Session start (`memory_recall`) uses the configured weights as they are: it often has little to match on, so what is recent and important matters. In `memory_search` someone asked for something, so the match decides. `MEMORY_SEARCH_PRIOR_SCALE` (default 0.2) is the share of the last three weights that a search keeps; the rest moves to the first two, and the total stays the same.
 
 ### Long memories are searched in full
 
-The embedding model reads 256 tokens (roughly 900 characters) and silently ignores the rest. A longer memory therefore also gets a vector for each overlapping 128-token piece of its text, and a search scores it by whichever part is closest. Near-duplicate detection and the graph still compare whole memories.
+The embedding model reads 256 tokens (roughly 900 characters) and silently ignores the rest. A longer memory therefore also gets a vector for each overlapping 128-token piece of its text, and a search scores it by whichever part is closest. Near-duplicate detection and the graph still compare whole memories. With another `MEMORY_MODEL_NAME` this works if its tokenizer reports where each token is, as the "fast" Hugging Face ones do; otherwise a memory is searched by what the model reads of it.
 
-Pieces are stored with every write. Memories that have none, for example after an upgrade, are indexed in the background when the server starts, newest first. Search works meanwhile and finds those by their opening and their words, as before. On a database of 11,000 memories this took about 9 minutes and added about 80 MB.
+Storing, updating, merging and importing memories stores their pieces too. A script that changes a memory's text directly in the database removes them. Memories that have none, for example after such a change or an upgrade, are indexed in the background when the server starts, newest first. Search works meanwhile and finds those by their opening and their words, as before. On a database of 11,000 memories this took about 10 minutes and added about 100 MB.
 
 ### Three-Tier Aging
 
