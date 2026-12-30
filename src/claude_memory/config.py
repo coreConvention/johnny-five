@@ -56,6 +56,15 @@ class MemorySettings(BaseSettings):
     gamma: float = Field(default=0.10, description="Frequency weight.")
     delta: float = Field(default=0.25, description="Importance weight.")
     kappa: float = Field(default=0.30, description="Lexical-overlap (keyword boost) weight.")
+    search_prior_scale: float = Field(
+        default=0.2,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "memory_search only: how much of beta, gamma and delta to keep. "
+            "The rest goes to alpha and kappa, so the match with the query decides."
+        ),
+    )
 
     # Decay
     decay_rate: float = Field(

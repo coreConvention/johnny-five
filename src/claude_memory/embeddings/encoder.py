@@ -11,6 +11,10 @@ if TYPE_CHECKING:
 
 _DEFAULT_MODEL = "all-MiniLM-L6-v2"
 
+# Size and overlap of the windows encode_pieces() cuts, in tokens (issue #91).
+_PIECE_TOKENS: int = 128
+_PIECE_OVERLAP: int = 24
+
 
 class EmbeddingEncoder:
     """Lazy-loading, thread-safe encoder backed by a sentence-transformers model.
@@ -29,6 +33,10 @@ class EmbeddingEncoder:
         self._model_name = model_name
         self._model: SentenceTransformer | None = None
         self._lock = threading.Lock()
+        # One text at a time. The tokenizer raises "Already borrowed" when two
+        # threads use it at once, and memories are indexed in a second thread
+        # while searches run.
+        self._encode_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -64,6 +72,9 @@ class EmbeddingEncoder:
     def encode(self, text: str) -> list[float]:
         """Encode a single piece of text into a unit-length embedding vector.
 
+        The model reads only the first ``max_seq_length`` tokens and drops the
+        rest without a warning; :meth:`encode_pieces` covers a longer text.
+
         Parameters
         ----------
         text:
@@ -76,8 +87,39 @@ class EmbeddingEncoder:
             similarity comparisons.
         """
         model = self._load_model()
-        embedding = model.encode(text, normalize_embeddings=True)
+        with self._encode_lock:
+            embedding = model.encode(text, normalize_embeddings=True)
         return embedding.tolist()  # type: ignore[union-attr]
+
+    def encode_pieces(self, text: str) -> list[list[float]]:
+        """Encode overlapping windows that together cover all of *text*.
+
+        Returns an empty list when :meth:`encode` already reads the whole text,
+        so a short memory costs nothing extra. The windows are shorter than the
+        model allows, because a vector of one point is closer to a question
+        about that point than a vector of several.
+        """
+        model = self._load_model()
+        tokenizer = model.tokenizer
+        with self._encode_lock:
+            spans: list[tuple[int, int]] = tokenizer(
+                text,
+                add_special_tokens=False,
+                return_offsets_mapping=True,
+                truncation=False,
+                verbose=False,
+            )["offset_mapping"]
+            room: int = model.max_seq_length - tokenizer.num_special_tokens_to_add()
+            if len(spans) <= room:
+                return []
+            size: int = min(_PIECE_TOKENS, room)
+            step: int = size - min(_PIECE_OVERLAP, size // 2)
+            pieces: list[str] = [
+                text[spans[start][0]:spans[min(start + size, len(spans)) - 1][1]]
+                for start in range(0, len(spans) - (size - step), step)
+            ]
+            embeddings = model.encode(pieces, normalize_embeddings=True)
+        return embeddings.tolist()  # type: ignore[union-attr]
 
     def encode_batch(self, texts: list[str]) -> list[list[float]]:
         """Encode multiple texts in one call (batched for efficiency).
@@ -95,7 +137,8 @@ class EmbeddingEncoder:
         if not texts:
             return []
         model = self._load_model()
-        embeddings = model.encode(texts, normalize_embeddings=True)
+        with self._encode_lock:
+            embeddings = model.encode(texts, normalize_embeddings=True)
         return embeddings.tolist()  # type: ignore[union-attr]
 
 

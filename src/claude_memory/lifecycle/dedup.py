@@ -15,6 +15,7 @@ from claude_memory.db.queries import (
     MemoryRecord,
     get_memory,
     insert_memory,
+    replace_pieces,
     search_vec,
     update_memory,
 )
@@ -256,15 +257,17 @@ def store_with_dedup(
             # would otherwise climb to 10 in five runs (issue #45).
             fields["content"] = merged_content
             fields["importance"] = min(existing.importance + 1.0, 10.0)
+            # Encoded before the first write, which takes SQLite's write lock.
+            merged_embedding: list[float] = encoder.encode(merged_content)
+            merged_pieces: list[list[float]] = encoder.encode_pieces(merged_content)
         update_memory(conn, existing.id, **fields)
 
         if content_changed:
-            # Re-embed the merged content in the vector table.
-            merged_embedding: list[float] = encoder.encode(merged_content)
             conn.execute(
                 "UPDATE memories_vec SET embedding = ? WHERE id = ?",
                 (json.dumps(merged_embedding), existing.id),
             )
+            replace_pieces(conn, existing.id, merged_pieces)
 
         return DedupResult(
             action="merged",
@@ -296,7 +299,9 @@ def store_with_dedup(
         metadata=metadata or {},
     )
 
+    pieces: list[list[float]] = encoder.encode_pieces(content)
     insert_memory(conn, record, embedding)
+    replace_pieces(conn, memory_id, pieces)
 
     if superseded is not None:
         update_memory(conn, superseded, tier="archived")

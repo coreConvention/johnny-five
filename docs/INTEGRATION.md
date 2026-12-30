@@ -353,6 +353,7 @@ All scoring weights are `MEMORY_*` env vars. The defaults below are sensible for
 | `MEMORY_GAMMA` | `0.10` | Frequency (access count) | Rarely. |
 | `MEMORY_DELTA` | `0.25` | Importance | Higher (0.35) if you're diligent about setting importance correctly. |
 | `MEMORY_KAPPA` | `0.30` | Lexical overlap (keyword boost) | Higher (0.40–0.50) for entity-heavy queries ("what's the name of that service?"). Lower (0.15) if you see too many false-keyword-match surface. Set to 0 to disable. |
+| `MEMORY_SEARCH_PRIOR_SCALE` | `0.2` | `memory_search` only: the share of beta, gamma and delta to keep; the rest goes to alpha and kappa | Higher if searches should favour recent or important memories over closer matches. `1` ranks a search with the weights above. |
 | `MEMORY_RECENCY_DECAY` | `0.01` | Retrieval-time recency half-life. Default `0.01` ≈ 69-day half-life. | `0.002` (~1-year half-life) for long retention. `0.0` disables recency decay entirely. |
 | `MEMORY_DECAY_RATE` | `0.995` | Daily importance-decay multiplier (aging cycle, not retrieval) | `0.9995` for slow years-scale decay. `1.0` disables. |
 | `MEMORY_DEDUP_THRESHOLD` | `0.15` | Cosine distance under which a new memory merges into a duplicate | Lower (0.08) for aggressive dedup; higher (0.25) to keep near-duplicates separate. |

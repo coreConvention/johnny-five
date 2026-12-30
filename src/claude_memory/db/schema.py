@@ -73,6 +73,53 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0(
     embedding float[{embedding_dim}]
 );
 
+-- ── Pieces of long memories (issue #91) ─────────────────────────────────
+-- The model reads only the start of a long text, so memories_vec holds a vector
+-- of each memory's opening. These hold vectors of windows over the whole text.
+-- memories_vec stays one vector per memory: near-duplicate detection and the
+-- graph compare whole memories, and one shared paragraph must not merge two.
+--
+-- The ids are whole numbers because a search hands sqlite-vec the ids it may
+-- return: tens of thousands, which take it ten times as long to look up as text.
+-- memories_indexed says which memories are done, short ones without any piece
+-- included.
+CREATE TABLE IF NOT EXISTS memory_pieces (
+    id        INTEGER PRIMARY KEY,
+    memory_id TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_pieces_memory_id
+    ON memory_pieces (memory_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_pieces_vec USING vec0(
+    id INTEGER PRIMARY KEY,
+    embedding float[{embedding_dim}]
+);
+
+CREATE TABLE IF NOT EXISTS memories_indexed (
+    memory_id TEXT PRIMARY KEY
+);
+
+-- Triggers, not callers, drop a memory's pieces when its text changes or it is
+-- deleted. A script that knows only the older tables then cannot leave vectors
+-- of removed text behind, and the server's next start indexes the new text.
+-- The vectors go one by one: sqlite-vec looks up ``id = ?`` directly, but reads
+-- its whole table for ``id IN (SELECT ...)``, 50 times slower per memory.
+CREATE TRIGGER IF NOT EXISTS memory_pieces_ad AFTER DELETE ON memory_pieces BEGIN
+    DELETE FROM memory_pieces_vec WHERE id = OLD.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_pieces_ad AFTER DELETE ON memories BEGIN
+    DELETE FROM memory_pieces WHERE memory_id = OLD.id;
+    DELETE FROM memories_indexed WHERE memory_id = OLD.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_pieces_au AFTER UPDATE OF content ON memories
+WHEN NEW.content IS NOT OLD.content BEGIN
+    DELETE FROM memory_pieces WHERE memory_id = OLD.id;
+    DELETE FROM memories_indexed WHERE memory_id = OLD.id;
+END;
+
 -- ── Indexes ─────────────────────────────────────────────────────────────
 CREATE INDEX IF NOT EXISTS idx_memories_type_importance
     ON memories (type, importance);

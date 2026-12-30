@@ -15,12 +15,15 @@ casualty of a future refactor.
 from __future__ import annotations
 
 import json
+import threading
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
 import anyio
 import httpx
+import pytest
 
+from claude_memory import server
 from claude_memory.server import create_http_app
 
 
@@ -44,6 +47,23 @@ STREAMABLE_HEADERS = {
 }
 
 TOOLS_LIST_REQUEST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+
+
+@pytest.fixture(autouse=True)
+def index_runs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Names of the threads that indexed a batch, in place of the real work.
+
+    A started server indexes waiting memories. Left in, that would open the
+    database of whoever runs these tests and load the model.
+    """
+    runs: list[str] = []
+
+    def record() -> int:
+        runs.append(threading.current_thread().name)
+        return 0
+
+    monkeypatch.setattr(server, "_index_one_batch", record)
+    return runs
 
 
 @asynccontextmanager
@@ -99,6 +119,16 @@ def test_both_transports_are_mounted() -> None:
     # Streamable HTTP is registered twice on purpose: an exact-path Route and a
     # Mount, so that "/mcp" and "/mcp/" both resolve without a redirect.
     assert paths.count("/mcp") == 2
+
+
+async def test_starting_the_server_indexes_waiting_memories(index_runs: list[str]) -> None:
+    """Once per start, and not in the thread that answers requests."""
+    async with http_client():
+        with anyio.fail_after(5):
+            while not index_runs:
+                await anyio.sleep(0.01)
+    assert len(index_runs) == 1
+    assert index_runs[0] != threading.current_thread().name
 
 
 # ---------------------------------------------------------------------------

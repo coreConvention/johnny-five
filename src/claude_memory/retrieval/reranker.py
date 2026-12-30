@@ -21,6 +21,7 @@ from claude_memory.retrieval.scorer import (
     ScoringWeights,
     compute_combined_score,
 )
+from claude_memory.stop_words import STOP_WORDS
 
 if TYPE_CHECKING:
     from claude_memory.db.queries import MemoryRecord
@@ -172,44 +173,10 @@ def _days_since(dt: datetime | str | None) -> float:
 # point at which mempalace's LoCoMo R@10 jumps from 60% → 89%).
 # ---------------------------------------------------------------------------
 
-_STOP_WORDS: frozenset[str] = frozenset({
-    # Wh-question words
-    "what", "when", "where", "who", "whom", "whose", "why", "how", "which",
-    # Auxiliaries / modals
-    "did", "do", "does", "done", "was", "were", "is", "are", "am", "be",
-    "been", "being", "have", "has", "had", "having",
-    "can", "could", "shall", "should", "will", "would", "may", "might", "must",
-    # Articles
-    "the", "a", "an",
-    # Common pronouns
-    "i", "me", "my", "mine", "myself",
-    "you", "your", "yours", "yourself", "yourselves",
-    "he", "him", "his", "himself",
-    "she", "her", "hers", "herself",
-    "it", "its", "itself",
-    "we", "us", "our", "ours", "ourselves",
-    "they", "them", "their", "theirs", "themselves",
-    "this", "that", "these", "those",
-    # Prepositions
-    "in", "on", "at", "to", "for", "of", "with", "by", "from", "about",
-    "into", "onto", "upon", "over", "under", "through", "between", "among",
-    "after", "before", "during", "since", "until", "till", "up", "down",
-    "out", "off",
-    # Conjunctions / connectives
-    "and", "or", "but", "nor", "so", "yet", "if", "then", "else",
-    "as", "than", "because", "although", "though", "while",
-    # Relative / determiners / negation
-    "there", "here", "some", "any", "all", "each", "every",
-    "no", "not", "never", "always", "also", "too", "very", "really",
-    "just", "only", "even",
-    # Temporal filler
-    "ago", "last", "now", "today", "yesterday", "tomorrow", "soon",
-})
-
 _TOKEN_PATTERN = re.compile(r"[a-zA-Z][a-zA-Z0-9_]{2,}")
 
 
-def _tokenize(text: str) -> set[str]:
+def tokenize(text: str) -> set[str]:
     """Extract a set of lowercase keyword tokens from free text.
 
     Rules
@@ -225,17 +192,19 @@ def _tokenize(text: str) -> set[str]:
     if not text:
         return set()
     tokens = _TOKEN_PATTERN.findall(text.lower())
-    return {t for t in tokens if t not in _STOP_WORDS}
+    return {t for t in tokens if t not in STOP_WORDS}
 
 
 def _keyword_overlap(
     query_tokens: set[str],
     record: MemoryRecord,
+    word_weights: dict[str, float] | None = None,
 ) -> float:
     """Fraction of the query's meaningful tokens that appear in *record*.
 
     Computed over ``record.content`` plus ``record.tags``.  Returns a value
     in ``[0, 1]`` where 1.0 means every query keyword has a literal match.
+    With *word_weights* a token counts for its weight; without, all count alike.
 
     Returns 0.0 if *query_tokens* is empty (equivalent to disabling the
     keyword boost for this candidate).
@@ -250,11 +219,13 @@ def _keyword_overlap(
         tags_text = tags
     else:
         tags_text = ""
-    record_tokens: set[str] = _tokenize(f"{content} {tags_text}")
+    record_tokens: set[str] = tokenize(f"{content} {tags_text}")
     if not record_tokens:
         return 0.0
-    hits: int = len(query_tokens & record_tokens)
-    return hits / len(query_tokens)
+    hits: set[str] = query_tokens & record_tokens
+    if word_weights is None:
+        return len(hits) / len(query_tokens)
+    return sum(word_weights[t] for t in hits) / sum(word_weights[t] for t in query_tokens)
 
 
 def rerank(
@@ -264,6 +235,7 @@ def rerank(
     top_k: int = 15,
     tier_thresholds: dict[str, float] | None = None,
     query: str | None = None,
+    word_weights: dict[str, float] | None = None,
 ) -> list[ScoredCandidate]:
     """Score, filter, and rank retrieval candidates.
 
@@ -293,6 +265,11 @@ def rerank(
         Override the default minimum semantic-similarity thresholds per
         tier.  Keys are tier names (``"hot"``, ``"warm"``, ``"cold"``);
         values are floats in [0, 1].
+    query:
+        The query text, for the keyword-overlap signal.
+    word_weights:
+        A weight for every token of *query*, so that some count for more in
+        that signal. ``None`` counts them alike.
 
     Returns
     -------
@@ -305,7 +282,7 @@ def rerank(
 
     # Tokenise the query once up front; an empty set disables the keyword
     # boost for all candidates in this call (lexical_score=0.0).
-    query_tokens: set[str] = _tokenize(query) if query else set()
+    query_tokens: set[str] = tokenize(query) if query else set()
 
     scored: list[ScoredCandidate] = []
 
@@ -337,7 +314,7 @@ def rerank(
         days: float = _days_since(getattr(record, "last_accessed", None))
         access_count: int = getattr(record, "access_count", 0)
         importance: float = getattr(record, "importance", 5.0)
-        lexical: float = _keyword_overlap(query_tokens, record)
+        lexical: float = _keyword_overlap(query_tokens, record, word_weights)
 
         sc = compute_combined_score(
             semantic_similarity=semantic_sim,

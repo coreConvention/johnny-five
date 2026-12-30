@@ -2,7 +2,7 @@
 
 Covers:
 
-- ``_tokenize`` and ``_STOP_WORDS`` — the query/memory tokeniser used for the
+- ``tokenize`` and ``STOP_WORDS`` — the query/memory tokeniser used for the
   lexical overlap signal.
 - ``_keyword_overlap`` — Jaccard-lite fraction of query tokens present in a
   memory record (content + tags).
@@ -23,11 +23,11 @@ from datetime import datetime, timedelta, timezone
 from claude_memory.db.queries import MemoryRecord
 from claude_memory.retrieval.reranker import (
     RetrievalCandidate,
-    _STOP_WORDS,
     _keyword_overlap,
-    _tokenize,
+    tokenize,
     rerank,
 )
+from claude_memory.stop_words import STOP_WORDS
 from claude_memory.retrieval.scorer import ScoringWeights, compute_combined_score
 from claude_memory.retrieval.search import (
     SearchResult,
@@ -86,16 +86,16 @@ def _make_search_result(content: str, score: float = 0.5) -> SearchResult:
 
 
 # ---------------------------------------------------------------------------
-# _tokenize / _STOP_WORDS
+# tokenize / STOP_WORDS
 # ---------------------------------------------------------------------------
 
 
 class TestTokenize:
     def test_empty_returns_empty_set(self) -> None:
-        assert _tokenize("") == set()
+        assert tokenize("") == set()
 
     def test_drops_stopwords(self) -> None:
-        result: set[str] = _tokenize("What is the purpose of the login flow?")
+        result: set[str] = tokenize("What is the purpose of the login flow?")
         # Wh-words and articles gone.
         assert "what" not in result
         assert "the" not in result
@@ -106,7 +106,7 @@ class TestTokenize:
 
     def test_drops_short_tokens(self) -> None:
         """Tokens shorter than 3 chars are dropped (filters out noise)."""
-        result: set[str] = _tokenize("a bb ccc dddd")
+        result: set[str] = tokenize("a bb ccc dddd")
         assert "a" not in result
         assert "bb" not in result
         assert "ccc" in result
@@ -114,20 +114,20 @@ class TestTokenize:
 
     def test_preserves_underscores(self) -> None:
         """Snake_case identifiers stay as single tokens."""
-        result: set[str] = _tokenize("memory_store and memory_recall use snake_case")
+        result: set[str] = tokenize("memory_store and memory_recall use snake_case")
         assert "memory_store" in result
         assert "memory_recall" in result
         assert "snake_case" in result
 
     def test_is_case_insensitive(self) -> None:
-        result: set[str] = _tokenize("ForumThread AuthorId SignalR")
+        result: set[str] = tokenize("ForumThread AuthorId SignalR")
         assert "forumthread" in result
         assert "authorid" in result
         assert "signalr" in result
 
     def test_stop_words_covers_common_question_words(self) -> None:
         for stop in ("what", "when", "how", "which", "was", "the", "of"):
-            assert stop in _STOP_WORDS, f"expected {stop!r} in STOP_WORDS"
+            assert stop in STOP_WORDS, f"expected {stop!r} in STOP_WORDS"
 
 
 # ---------------------------------------------------------------------------
@@ -144,18 +144,18 @@ class TestKeywordOverlap:
         record = _make_memory_record(
             content="Forum threads use the authorId field",
         )
-        overlap: float = _keyword_overlap(_tokenize("forum authorId"), record)
+        overlap: float = _keyword_overlap(tokenize("forum authorId"), record)
         assert overlap == 1.0
 
     def test_partial_match(self) -> None:
         record = _make_memory_record(content="User preferences stored in profile")
         # "user" matches; "authentication" doesn't → 1 / 2 = 0.5.
-        overlap: float = _keyword_overlap(_tokenize("user authentication"), record)
+        overlap: float = _keyword_overlap(tokenize("user authentication"), record)
         assert overlap == 0.5
 
     def test_no_match(self) -> None:
         record = _make_memory_record(content="completely unrelated content here")
-        assert _keyword_overlap(_tokenize("forum authorId"), record) == 0.0
+        assert _keyword_overlap(tokenize("forum authorId"), record) == 0.0
 
     def test_includes_tags(self) -> None:
         """Tags contribute to the record's token set alongside content."""
@@ -163,13 +163,13 @@ class TestKeywordOverlap:
             content="content text", tags=["forum", "signalr"],
         )
         # "signalr" from tags matches 1/2 query tokens.
-        assert _keyword_overlap(_tokenize("signalr broadcasts"), record) == 0.5
+        assert _keyword_overlap(tokenize("signalr broadcasts"), record) == 0.5
 
     def test_handles_json_string_tags(self) -> None:
         """Defensive: MemoryRecord tags can be either list or JSON string."""
         record = _make_memory_record(content="any content")
         record.tags = json.dumps(["forum", "signalr"])  # type: ignore[assignment]
-        assert _keyword_overlap(_tokenize("signalr"), record) == 1.0
+        assert _keyword_overlap(tokenize("signalr"), record) == 1.0
 
 
 # ---------------------------------------------------------------------------

@@ -20,7 +20,7 @@ existing tests and semantic-only callers unchanged.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +44,29 @@ class ScoringWeights:
     delta: float = 0.25  # importance
     kappa: float = 0.0   # lexical overlap (opt-in keyword boost)
     recency_decay: float = 0.01  # per-day decay rate for the recency signal
+
+
+def favour_match(weights: ScoringWeights, prior_scale: float) -> ScoringWeights:
+    """Weights for a search, where the match with the query should decide.
+
+    Recency, frequency and importance say nothing about the query, yet together
+    they can outweigh it. This keeps *prior_scale* of their weight and moves the
+    rest to the two signals that do depend on the query, in proportion to what
+    those already have. The total stays the same, so a caller that compares a
+    score with a fixed limit can keep that limit.
+    """
+    match: float = weights.alpha + weights.kappa
+    if match <= 0:
+        return weights
+    freed: float = (weights.beta + weights.gamma + weights.delta) * (1 - prior_scale)
+    return replace(
+        weights,
+        alpha=weights.alpha * (1 + freed / match),
+        kappa=weights.kappa * (1 + freed / match),
+        beta=weights.beta * prior_scale,
+        gamma=weights.gamma * prior_scale,
+        delta=weights.delta * prior_scale,
+    )
 
 
 @dataclass(frozen=True, slots=True)

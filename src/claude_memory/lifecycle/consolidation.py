@@ -17,6 +17,7 @@ from claude_memory.db.queries import (
     get_memory,
     get_non_archived_memories,
     insert_memory,
+    replace_pieces,
     update_memory,
 )
 from claude_memory.embeddings.encoder import EmbeddingEncoder
@@ -360,6 +361,7 @@ def run_consolidation(
         )
 
         insert_memory(conn, consolidated_record, summary_embedding)
+        replace_pieces(conn, new_id, encoder.encode_pieces(summary_text))
         new_summaries += 1
         total_consolidated += len(cluster_memories)
 

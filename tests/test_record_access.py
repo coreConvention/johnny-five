@@ -30,7 +30,7 @@ from claude_memory.db.queries import MemoryRecord, insert_memory
 from claude_memory.mcp import tools
 from claude_memory.server import list_tools
 
-from tests.conftest import _TEST_SCHEMA_SQL, MockEncoder
+from tests.conftest import _TEST_SCHEMA_SQL, MockEncoder, load_vector_functions
 from tests.hook_python import StubMemoryServer, hook_python
 
 PROJECT: str = "/projects/example"
@@ -49,6 +49,7 @@ def database(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[[], sq
 
     def connect(*_: Any, **__: Any) -> sqlite3.Connection:
         conn = sqlite3.connect(path)
+        load_vector_functions(conn)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -187,6 +188,7 @@ def run_hook(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: Any) -> Ca
 
     def connect(*_: Any, **__: Any) -> sqlite3.Connection:
         conn = sqlite3.connect(path)
+        load_vector_functions(conn)
         conn.row_factory = sqlite3.Row
         return conn
 

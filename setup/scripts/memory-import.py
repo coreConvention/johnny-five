@@ -29,7 +29,13 @@ import sys
 
 from claude_memory.config import get_settings
 from claude_memory.db.connection import get_connection
-from claude_memory.db.queries import MemoryRecord, get_memory, insert_memory, update_memory
+from claude_memory.db.queries import (
+    MemoryRecord,
+    get_memory,
+    insert_memory,
+    replace_pieces,
+    update_memory,
+)
 from claude_memory.embeddings.encoder import get_encoder
 
 
@@ -139,6 +145,7 @@ def main() -> int:
             else:
                 insert_memory(conn, record, embedding)
                 inserted += 1
+            replace_pieces(conn, record.id, encoder.encode_pieces(record.content))
 
         if not args.dry_run:
             conn.commit()

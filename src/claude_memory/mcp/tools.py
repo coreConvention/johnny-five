@@ -20,6 +20,7 @@ from claude_memory.db.queries import (
     get_memory,
     get_stats,
     list_memories,
+    replace_pieces,
     update_memory,
 )
 from claude_memory.embeddings.encoder import EmbeddingEncoder, get_encoder
@@ -31,7 +32,7 @@ from claude_memory.lifecycle.consolidation import (
     run_consolidation,
 )
 from claude_memory.lifecycle.dedup import DedupResult, store_with_dedup
-from claude_memory.retrieval.scorer import ScoringWeights
+from claude_memory.retrieval.scorer import ScoringWeights, favour_match
 from claude_memory.retrieval.search import (
     SearchResult,
     recall_session_memories,
@@ -330,7 +331,9 @@ async def tool_memory_search(
     conn, encoder, settings = _get_deps()
     try:
         effective_top_k: int = top_k if top_k is not None else settings.top_k
-        weights: ScoringWeights = _weights_from_settings(settings)
+        weights: ScoringWeights = favour_match(
+            _weights_from_settings(settings), settings.search_prior_scale,
+        )
 
         results: list[SearchResult] = search_memories(
             conn=conn,
@@ -517,6 +520,9 @@ async def tool_memory_update(
         new_embedding: list[float] | None = (
             encoder.encode(content) if content is not None else None
         )
+        new_pieces: list[list[float]] = (
+            encoder.encode_pieces(content) if content is not None else []
+        )
 
         changed: int = update_memory(
             conn,
@@ -535,6 +541,7 @@ async def tool_memory_update(
                 "UPDATE memories_vec SET embedding = ? WHERE id = ?",
                 (json.dumps(new_embedding), memory_id),
             )
+            replace_pieces(conn, memory_id, new_pieces)
 
         conn.commit()
         result: dict = {"updated": True, "memory_id": memory_id}
