@@ -86,10 +86,6 @@ def _insert(
         metadata={},
     )
     insert_memory(conn, record, encoder.encode(content))
-    # Commit so the next scope-aware read can register its SQL helper: an open
-    # write transaction plus a cached SELECT makes SQLite refuse
-    # create_function (issue #31).
-    conn.commit()
 
 
 def _recall(

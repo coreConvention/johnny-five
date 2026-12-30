@@ -48,8 +48,7 @@ def _row(
         (id, f"content of {id}", json.dumps(["session-state"] if tags is None else tags),
          created_at, created_at, NOW, access_count, importance, tier, project_dir),
     )
-    # Commit: an open write transaction refuses create_function (issue #31).
-    conn.commit()
+    conn.commit()  # so that a test can tell whether a lookup leaves a write open
 
 
 class TestGuards:
@@ -208,8 +207,6 @@ class TestAfterRepeatedStores:
                     project_dir=PROJECT,
                 )
                 ids.append(result.memory_id)
-        # Commit: an open write transaction refuses create_function (issue #31).
-        db_conn.commit()
 
         row = queries.get_latest_session_state(db_conn, PROJECT)
         assert row is not None
