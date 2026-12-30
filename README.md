@@ -300,7 +300,7 @@ Every search combines five signals into a composite score, at most 1.30 with the
 | Signal | `memory_recall` | `memory_search` | Description |
 |--------|--------|--------|-------------|
 | Semantic similarity | 0.45 | 0.71 | Cosine similarity between the query and the closest part of the memory |
-| Keyword overlap | 0.30 | 0.48 | Share of the query's words the memory contains; in `memory_search` a rare word counts for more than a common one |
+| Keyword overlap | 0.30 | 0.48 | Share of the query's words the memory contains, without common words and words of one or two letters (`v2` and `42` do count); in `memory_search` a rare word counts for more than a common one |
 | Recency | 0.20 | 0.04 | Exponential decay based on days since last access |
 | Frequency | 0.10 | 0.02 | Log-scaled access count |
 | Importance | 0.25 | 0.05 | User-assigned score (0-10), decays daily at 0.995x |
@@ -311,7 +311,7 @@ Session start (`memory_recall`) uses the configured weights as they are: it ofte
 
 The embedding model reads 256 tokens (roughly 900 characters) and silently ignores the rest. A longer memory therefore also gets a vector for each overlapping 128-token piece of its text, and a search scores it by whichever part is closest. Near-duplicate detection and the graph still compare whole memories. With another `MEMORY_MODEL_NAME` this works if its tokenizer reports where each token is, as the "fast" Hugging Face ones do; otherwise a memory is searched by what the model reads of it.
 
-Storing, updating, merging and importing memories stores their pieces too. A script that changes a memory's text directly in the database removes them. Memories that have none, for example after such a change or an upgrade, get all their vectors again in the background when the server starts, newest first. Search works meanwhile and finds those by their opening and their words, as before. On a database of 11,000 memories this took about 10 minutes and added about 100 MB.
+Storing, updating, merging and importing memories stores their pieces too. A script that changes a memory's text directly in the database removes them. Memories that have none, for example after such a change or an upgrade, get all their vectors again in the background when the server starts, newest first. Search works meanwhile and finds those by their opening and their words, as before. On a database of 11,000 memories this took about 12 minutes and added about 100 MB.
 
 ### Three-Tier Aging
 

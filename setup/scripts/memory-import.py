@@ -34,6 +34,7 @@ from claude_memory.db.queries import (
     get_memory,
     insert_memory,
     replace_pieces,
+    replace_vector,
     update_memory,
 )
 from claude_memory.embeddings.encoder import get_encoder
@@ -137,10 +138,7 @@ def main() -> int:
                     project_dir=record.project_dir,
                     metadata=record.metadata,
                 )
-                conn.execute(
-                    "UPDATE memories_vec SET embedding = ? WHERE id = ?",
-                    (json.dumps(embedding), record.id),
-                )
+                replace_vector(conn, record.id, embedding)
                 updated += 1
             else:
                 insert_memory(conn, record, embedding)

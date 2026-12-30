@@ -21,6 +21,7 @@ from claude_memory.db.queries import (
     get_stats,
     list_memories,
     replace_pieces,
+    replace_vector,
     update_memory,
 )
 from claude_memory.embeddings.encoder import EmbeddingEncoder, get_encoder
@@ -537,10 +538,7 @@ async def tool_memory_update(
             return _content_conflict(memory_id)
 
         if new_embedding is not None:
-            conn.execute(
-                "UPDATE memories_vec SET embedding = ? WHERE id = ?",
-                (json.dumps(new_embedding), memory_id),
-            )
+            replace_vector(conn, memory_id, new_embedding)
             replace_pieces(conn, memory_id, new_pieces)
 
         conn.commit()

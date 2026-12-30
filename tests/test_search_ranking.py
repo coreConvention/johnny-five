@@ -138,6 +138,13 @@ class TestRareWords:
     def test_no_words_no_weights(self, corpus: sqlite3.Connection) -> None:
         assert word_rarity(corpus, set()) == {}
 
+    def test_a_memory_found_just_before_the_last_one_was_deleted_can_be_scored(
+        self, conn: sqlite3.Connection,
+    ) -> None:
+        record = _make_record("m", tags=[])
+        record.content = "the crane"
+        assert _keyword_overlap({"crane"}, record, word_rarity(conn, {"crane"})) == 1.0
+
     def test_one_rare_word_beats_two_common_ones(self, corpus: sqlite3.Connection) -> None:
         assert _ids(corpus, "harbour project ts2339", weights=ScoringWeights(kappa=1.0))[0] == "code"
 

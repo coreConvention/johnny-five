@@ -233,7 +233,7 @@ def update_memory(
     still exactly that text. The comparison is part of the ``UPDATE`` itself,
     so it is decided under SQLite's write lock and no other writer can slip in
     between the check and the write. Comparing the text, rather than its hash,
-    needs no SQL function, so it avoids registering one per call (issue #31).
+    needs no SQL function.
 
     Returns the number of rows changed: 0 means the memory is missing or, with
     *expected_content*, that its content no longer matches.
@@ -297,10 +297,11 @@ def _sanitize_fts_query(query: str) -> str:
     whole note as its query, and with a thousand words nearly every memory
     matches and has to be ranked, which took over a second.
     """
-    # An underscore alone matches nothing, so it must not take up one of the places.
-    words: list[str] = [
-        word for word in dict.fromkeys(re.findall(r"\w+", query)) if word.strip("_")
-    ]
+    # FTS5 ignores case, and an underscore alone matches nothing. Neither a second
+    # spelling nor an underscore may take up one of the places.
+    words: list[str] = list(
+        {word.lower(): word for word in re.findall(r"\w+", query) if word.strip("_")}.values(),
+    )
     telling: list[str] = [word for word in words if word.lower() not in STOP_WORDS]
     return " OR ".join(f'"{word}"' for word in (telling or words)[:_FTS_MAX_WORDS])
 
@@ -402,8 +403,9 @@ def word_rarity(conn: sqlite3.Connection, words: set[str]) -> dict[str, float]:
 
     The usual inverse document frequency. A project's own name is in most of its
     memories and says little; an error code is in two and says nearly everything.
+    Never 0, not even if another session has just deleted the last memory.
     """
-    total: int = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+    total: int = max(1, conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0])
     rarity: dict[str, float] = {}
     for word in words:
         found: int = conn.execute(

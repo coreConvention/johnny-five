@@ -16,6 +16,7 @@ from claude_memory.db.queries import (
     get_memory,
     insert_memory,
     replace_pieces,
+    replace_vector,
     search_vec,
     update_memory,
 )
@@ -263,10 +264,7 @@ def store_with_dedup(
         update_memory(conn, existing.id, **fields)
 
         if content_changed:
-            conn.execute(
-                "UPDATE memories_vec SET embedding = ? WHERE id = ?",
-                (json.dumps(merged_embedding), existing.id),
-            )
+            replace_vector(conn, existing.id, merged_embedding)
             replace_pieces(conn, existing.id, merged_pieces)
 
         return DedupResult(

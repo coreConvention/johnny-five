@@ -100,8 +100,8 @@ CREATE TABLE IF NOT EXISTS memories_indexed (
 -- Triggers, not callers, drop a memory's pieces when its text changes or it is
 -- deleted. A script that knows only the older tables then cannot leave vectors
 -- of removed text behind, and the server's next start indexes the new text.
--- The one on INSERT is for INSERT OR REPLACE, which removes the old row without
--- running a DELETE trigger.
+-- OR REPLACE removes the row that is in the way without running a DELETE trigger,
+-- so the ones on INSERT and UPDATE clear the new id as well.
 CREATE TRIGGER IF NOT EXISTS memories_pieces_ai AFTER INSERT ON memories BEGIN
     DELETE FROM memory_pieces WHERE memory_id = NEW.id;
     DELETE FROM memories_indexed WHERE memory_id = NEW.id;
@@ -114,8 +114,8 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS memories_pieces_au AFTER UPDATE OF id, content ON memories
 WHEN NEW.content IS NOT OLD.content OR NEW.id IS NOT OLD.id BEGIN
-    DELETE FROM memory_pieces WHERE memory_id = OLD.id;
-    DELETE FROM memories_indexed WHERE memory_id = OLD.id;
+    DELETE FROM memory_pieces WHERE memory_id IN (OLD.id, NEW.id);
+    DELETE FROM memories_indexed WHERE memory_id IN (OLD.id, NEW.id);
 END;
 
 -- ── Indexes ─────────────────────────────────────────────────────────────

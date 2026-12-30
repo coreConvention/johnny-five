@@ -16,12 +16,14 @@ import re
 import sqlite3
 import threading
 from collections.abc import Iterator
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from claude_memory import server
+from claude_memory.config import MemorySettings
 from claude_memory.db.queries import (
     delete_memory,
     get_memory,
@@ -37,6 +39,7 @@ from claude_memory.embeddings import encoder as encoder_module
 from claude_memory.embeddings.encoder import EmbeddingEncoder
 from claude_memory.lifecycle.dedup import store_with_dedup
 from claude_memory.lifecycle.indexing import index_waiting_memories
+from claude_memory.mcp import tools
 from claude_memory.retrieval.search import recall_session_memories, search_memories
 
 from tests.test_tag_filter import _make_record, _near, _real_vec_connection, _unit
@@ -227,6 +230,13 @@ class TestPiecesFollowTheText:
         assert search_pieces(conn, _unit(0), top_k=5) == []
         assert {id for id, _ in memories_to_index(conn, 5)} == {"m", "renamed"}
 
+    def test_a_row_pushed_out_by_a_changed_id_leaves_none(self, conn: sqlite3.Connection) -> None:
+        _add(conn, "taken", [_unit(0)])
+        _add(conn, "other", [])
+        conn.execute("UPDATE OR REPLACE memories SET id = 'taken' WHERE id = 'other'")
+        assert _stored(conn) == (0, 0)
+        assert [id for id, _ in memories_to_index(conn, 5)] == ["taken"]
+
     def test_other_changes_keep_them(self, conn: sqlite3.Connection) -> None:
         _add(conn, "m", [_unit(0), _unit(1)])
         update_memory(conn, "m", importance=9.0, tier="cold", content="unrelated")
@@ -288,6 +298,22 @@ class TestIndexingWaitingMemories:
         assert nearest["boats"] == [("changed", pytest.approx(0.0, abs=1e-6))]
         assert nearest["apples"] == [("new", pytest.approx(0.0, abs=1e-6))]
         assert all(distance > 0.5 for _, distance in nearest["clocks"])
+
+    async def test_an_update_gives_a_memory_the_vector_it_never_had(
+        self, conn: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # A script added it with plain SQLite. Once updated it no longer waits for the indexing.
+        _add(conn, "m", [])
+        conn.execute("DELETE FROM memories_vec")
+        conn.commit()
+        monkeypatch.setattr(
+            tools, "_get_deps", lambda: (_real_vec_connection(tmp_path / "vec.db"), TopicEncoder(), MemorySettings()),
+        )
+
+        assert (await tools.tool_memory_update("m", content="about boats"))["updated"]
+
+        assert memories_to_index(conn, 5) == []
+        assert search_vec(conn, TopicEncoder.topics["boats"], top_k=1) == [("m", pytest.approx(0.0, abs=1e-6))]
 
     def test_a_memory_changed_meanwhile_waits_for_its_new_text(
         self, conn: sqlite3.Connection, tmp_path: Path,
@@ -453,6 +479,11 @@ class TestFullTextQuery:
         filler: str = " ".join(f"word{i}" for i in range(200))
         assert [id for id, _ in search_fts(corpus, f"crane {filler}")] == ["both"]
         assert search_fts(corpus, f"{filler} crane") == []
+
+    def test_other_spellings_of_a_word_do_not_use_up_the_limit(self, corpus: sqlite3.Connection) -> None:
+        spellings: list[str] = ["".join(letters) for letters in product(*zip("unseen", "UNSEEN"))]
+        assert len(spellings) > 40
+        assert [id for id, _ in search_fts(corpus, f"{' '.join(spellings)} crane")] == ["both"]
 
     @pytest.mark.parametrize("query", ["", "  ", "?!", '"" * ()', "— … ·", "- / ,"])
     def test_punctuation_alone_finds_nothing_and_does_not_fail(self, corpus: sqlite3.Connection, query: str) -> None:
