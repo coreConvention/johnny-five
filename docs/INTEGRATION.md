@@ -587,7 +587,7 @@ Stop and inspect `docker ps -a`, Compose ownership, mounts, and logs. Do not del
 ## FAQ
 
 **Does the hybrid keyword-boost signal (κ) cost me anything?**
-Negligible. It runs in-memory against already-retrieved candidates, no new DB queries. Expect <5ms overhead per search for typical memory sizes.
+Very little. It compares words in memory for the candidates already found. `memory_search` also looks up how rare each word of the query is, one short full-text count per word: about 1 ms for a sentence and 13 ms for a 3,000-character query, on a database of 11,000 memories.
 
 **Can I run multiple projects' memories in one johnny-five instance?**
 Yes. Every store/search/recall accepts `project_dir` as a scope. Hooks resolve it to the repository's main checkout (see [How hooks choose `project_dir`](#how-hooks-choose-project_dir)). One canonical container serves every project.

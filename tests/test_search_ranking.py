@@ -18,11 +18,18 @@ import pytest
 from pydantic import ValidationError
 
 from claude_memory.config import MemorySettings
-from claude_memory.db.queries import closest_distances, insert_memory, replace_pieces, search_fts, word_rarity
+from claude_memory.db.queries import (
+    closest_distances,
+    insert_memory,
+    replace_pieces,
+    search_fts,
+    search_vec,
+    word_rarity,
+)
 from claude_memory.mcp import tools
 from claude_memory.retrieval.reranker import _keyword_overlap
 from claude_memory.retrieval.scorer import ScoringWeights, favour_match
-from claude_memory.retrieval.search import search_memories
+from claude_memory.retrieval.search import _vector_pool, search_memories
 
 from tests.test_tag_filter import _AxisEncoder, _make_record, _near, _real_vec_connection, _unit
 
@@ -164,6 +171,22 @@ class TestEveryCandidateIsMeasured:
 
         assert distances == pytest.approx({"opening": 0.0, "end": 0.0, "short": 1 - 0.5 ** 0.5}, abs=1e-5)
         assert closest_distances(conn, _unit(0), []) == {}
+
+    @pytest.mark.parametrize("session_start", [False, True], ids=["search", "recall"])
+    def test_a_closer_piece_that_just_missed_the_limit_counts(
+        self, conn: sqlite3.Connection, session_start: bool,
+    ) -> None:
+        # The opening alone brings "target" in: other memories' pieces are nearer than its own.
+        _add(conn, "target", embedding=_near(9, 0.6))
+        replace_pieces(conn, "target", [_near(9, 0.5)])
+        for i in range(5):
+            _add(conn, f"other-{i}")
+            replace_pieces(conn, f"other-{i}", [_near(9, 0.1)])
+
+        pool = dict(_vector_pool(conn, _unit(0), top_k=2, project_dir=PROJECT, recall_scope=session_start))
+
+        assert pool["target"] == pytest.approx(closest_distances(conn, _unit(0), ["target"])["target"])
+        assert pool["target"] < dict(search_vec(conn, _unit(0), top_k=1))["target"]
 
     @pytest.mark.parametrize(
         ("content", "importance"), [("the crane", 5.0), ("unrelated", 9.0)], ids=["by-its-words", "by-importance"],

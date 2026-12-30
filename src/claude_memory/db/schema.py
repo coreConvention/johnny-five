@@ -112,8 +112,8 @@ CREATE TRIGGER IF NOT EXISTS memories_pieces_ad AFTER DELETE ON memories BEGIN
     DELETE FROM memories_indexed WHERE memory_id = OLD.id;
 END;
 
-CREATE TRIGGER IF NOT EXISTS memories_pieces_au AFTER UPDATE OF content ON memories
-WHEN NEW.content IS NOT OLD.content BEGIN
+CREATE TRIGGER IF NOT EXISTS memories_pieces_au AFTER UPDATE OF id, content ON memories
+WHEN NEW.content IS NOT OLD.content OR NEW.id IS NOT OLD.id BEGIN
     DELETE FROM memory_pieces WHERE memory_id = OLD.id;
     DELETE FROM memories_indexed WHERE memory_id = OLD.id;
 END;

@@ -83,18 +83,22 @@ def _vector_pool(
 ) -> list[tuple[str, float]]:
     """The memories nearest to *embedding*, each by its closest part (issue #91).
 
-    A memory's own vector covers its opening, its pieces all of it. The nearer
-    of the two decides. Up to *top_k* come from each, so the pool never holds
-    fewer memories than the opening alone would find.
+    A memory's own vector covers its opening, its pieces all of it. Up to *top_k*
+    memories come from each, so the pool never holds fewer than the opening alone
+    would find. All of them are then measured by both: the closest part of a
+    memory that its opening brought in may have just missed the other limit.
     """
-    pool: dict[str, float] = {}
-    for search in (search_vec, search_pieces):
-        for memory_id, distance in search(
+    openings, pieces = (
+        search(
             conn, embedding, top_k=top_k, project_dir=project_dir,
             recall_scope=recall_scope, required_tags=required_tags,
-        ):
-            pool[memory_id] = min(distance, pool.get(memory_id, distance))
-    return list(pool.items())
+        )
+        for search in (search_vec, search_pieces)
+    )
+    if not pieces:
+        return openings
+    found: dict[str, None] = dict.fromkeys(memory_id for memory_id, _ in openings + pieces)
+    return list(closest_distances(conn, embedding, list(found)).items())
 
 
 def _lookup_records(

@@ -30,6 +30,7 @@ from claude_memory.db.queries import (
     replace_pieces,
     search_fts,
     search_pieces,
+    search_vec,
     update_memory,
 )
 from claude_memory.embeddings import encoder as encoder_module
@@ -218,6 +219,14 @@ class TestPiecesFollowTheText:
         assert _stored(conn) == (0, 0)
         assert memories_to_index(conn, 10) == [("m", "another text")]
 
+    def test_another_memory_that_takes_the_id_gets_none_of_them(self, conn: sqlite3.Connection) -> None:
+        _add(conn, "m", [_unit(0)])
+        _add(conn, "other", [])
+        conn.execute("UPDATE memories SET id = 'renamed' WHERE id = 'm'")
+        conn.execute("UPDATE memories SET id = 'm' WHERE id = 'other'")
+        assert search_pieces(conn, _unit(0), top_k=5) == []
+        assert {id for id, _ in memories_to_index(conn, 5)} == {"m", "renamed"}
+
     def test_other_changes_keep_them(self, conn: sqlite3.Connection) -> None:
         _add(conn, "m", [_unit(0), _unit(1)])
         update_memory(conn, "m", importance=9.0, tier="cold", content="unrelated")
@@ -258,6 +267,27 @@ class TestIndexingWaitingMemories:
 
         assert counts == [2, 2, 1]
         assert {id for id, _ in search_pieces(conn, _unit(0), top_k=5)} == {"m1", "m3"}
+
+    def test_text_written_by_a_script_is_found_by_what_it_says_now(
+        self, conn: sqlite3.Connection, tmp_path: Path,
+    ) -> None:
+        store_with_dedup(conn, TopicEncoder(), content="about clocks", type="lesson", tags=[], project_dir=PROJECT)  # type: ignore[arg-type]
+        conn.commit()
+        plain = sqlite3.connect(tmp_path / "vec.db")
+        plain.execute("UPDATE memories SET content = 'about boats', id = 'changed'")
+        plain.execute(
+            "INSERT INTO memories (id, content, type, created_at, updated_at, last_accessed) "
+            "SELECT 'new', 'about apples', type, created_at, updated_at, last_accessed FROM memories",
+        )
+        plain.commit()
+        plain.close()
+
+        index_waiting_memories(conn, TopicEncoder())  # type: ignore[arg-type]
+
+        nearest = {topic: search_vec(conn, vector, top_k=1) for topic, vector in TopicEncoder.topics.items()}
+        assert nearest["boats"] == [("changed", pytest.approx(0.0, abs=1e-6))]
+        assert nearest["apples"] == [("new", pytest.approx(0.0, abs=1e-6))]
+        assert all(distance > 0.5 for _, distance in nearest["clocks"])
 
     def test_a_memory_changed_meanwhile_waits_for_its_new_text(
         self, conn: sqlite3.Connection, tmp_path: Path,

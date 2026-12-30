@@ -1,4 +1,4 @@
-"""Fills in the pieces of memories that have none stored (issue #91).
+"""Fills in the vectors of memories that were not stored by this code (issue #91).
 
 Storing or updating a memory indexes it in the same transaction. What is left
 for this module is everything written another way: a database from before pieces
@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import sqlite3
 
-from claude_memory.db.queries import memories_to_index, replace_pieces
+from claude_memory.db.queries import memories_to_index, replace_pieces, replace_vector
 from claude_memory.embeddings.encoder import EmbeddingEncoder
 
 
@@ -24,24 +24,28 @@ def index_waiting_memories(
 
     0 means nothing is waiting. The slow part, encoding, runs before the write
     transaction opens, so other sessions can keep writing meanwhile. If one of
-    them changed or deleted a memory in that time, its pieces are not stored
+    them changed or deleted a memory in that time, its vectors are not stored
     here: they describe text that is gone, and the memory is still waiting.
+
+    The memory's own vector is made again as well. A script that wrote the text
+    without the vector left the old one in place, or none at all.
     """
     waiting: list[tuple[str, str]] = memories_to_index(conn, limit)
     if not waiting:
         return 0
-    encoded: list[tuple[str, str, list[list[float]]]] = [
-        (memory_id, content, encoder.encode_pieces(content))
+    encoded: list[tuple[str, str, list[float], list[list[float]]]] = [
+        (memory_id, content, encoder.encode(content), encoder.encode_pieces(content))
         for memory_id, content in waiting
     ]
 
     conn.execute("BEGIN IMMEDIATE")
     try:
-        for memory_id, content, pieces in encoded:
+        for memory_id, content, vector, pieces in encoded:
             row = conn.execute(
                 "SELECT content FROM memories WHERE id = ?", (memory_id,),
             ).fetchone()
             if row is not None and row["content"] == content:
+                replace_vector(conn, memory_id, vector)
                 replace_pieces(conn, memory_id, pieces)
         conn.commit()
     except BaseException:

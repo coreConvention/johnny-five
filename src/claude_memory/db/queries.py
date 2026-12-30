@@ -554,6 +554,17 @@ def replace_pieces(
     )
 
 
+def replace_vector(conn: sqlite3.Connection, memory_id: str, embedding: list[float]) -> None:
+    """Store *embedding* as the memory's own vector, whether it has one or not."""
+    known = conn.execute("SELECT 1 FROM memories_vec WHERE id = ?", (memory_id,)).fetchall()
+    conn.execute(
+        "UPDATE memories_vec SET embedding = ? WHERE id = ?"
+        if known
+        else "INSERT INTO memories_vec (embedding, id) VALUES (?, ?)",
+        (json.dumps(embedding), memory_id),
+    )
+
+
 def memories_to_index(conn: sqlite3.Connection, limit: int) -> list[tuple[str, str]]:
     """Up to *limit* ``(id, content)`` pairs whose pieces are not stored, newest first."""
     rows = conn.execute(
