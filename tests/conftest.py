@@ -11,6 +11,7 @@ import json
 import math
 import pathlib
 import sqlite3
+import struct
 import sys
 import types
 
@@ -25,9 +26,24 @@ from unittest.mock import patch
 
 import pytest
 
+
+
+def load_vector_functions(conn: sqlite3.Connection) -> None:
+    """Give *conn* the one sqlite-vec function that works on a plain table."""
+
+    def read(vector: str | bytes) -> list[float]:
+        if isinstance(vector, bytes):
+            return list(struct.unpack(f"{len(vector) // 4}f", vector))
+        return json.loads(vector)
+
+    conn.create_function(
+        "vec_distance_L2", 2, lambda a, b: math.dist(read(a), read(b)), deterministic=True,
+    )
+
+
 # Mock sqlite_vec before any claude_memory imports can trigger it.
 _mock_sqlite_vec = types.ModuleType("sqlite_vec")
-_mock_sqlite_vec.load = lambda conn: None  # type: ignore[attr-defined]
+_mock_sqlite_vec.load = load_vector_functions  # type: ignore[attr-defined]
 sys.modules["sqlite_vec"] = _mock_sqlite_vec
 
 from claude_memory.db.queries import MemoryRecord, insert_memory
@@ -76,6 +92,10 @@ class MockEncoder:
 
     def encode_batch(self, texts: list[str]) -> list[list[float]]:
         return [self.encode(t) for t in texts]
+
+    def encode_pieces(self, text: str) -> list[list[float]]:
+        """No pieces, like a real encoder given a text it reads in full."""
+        return []
 
     @property
     def dimension(self) -> int:
@@ -193,6 +213,16 @@ CREATE TABLE IF NOT EXISTS memories_vec (
     embedding TEXT
 );
 
+-- Pieces of long memories
+CREATE TABLE IF NOT EXISTS memory_pieces (
+    id        INTEGER PRIMARY KEY,
+    memory_id TEXT NOT NULL,
+    embedding BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memories_indexed (
+    memory_id TEXT PRIMARY KEY
+);
+
 -- Indexes (same as production)
 CREATE INDEX IF NOT EXISTS idx_memories_type_importance
     ON memories (type, importance);
@@ -231,6 +261,7 @@ def db_conn() -> sqlite3.Connection:
     """
     conn: sqlite3.Connection = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
+    load_vector_functions(conn)
     conn.executescript(_TEST_SCHEMA_SQL)
 
     # Monkey-patch search_vec globally for the duration of this connection.

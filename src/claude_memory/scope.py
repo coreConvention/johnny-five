@@ -9,6 +9,7 @@ from __future__ import annotations
 import ntpath
 import posixpath
 import re
+from functools import lru_cache
 
 
 _WINDOWS_ABSOLUTE_PATH = re.compile(r"^[A-Za-z]:[\\/]")
@@ -29,6 +30,9 @@ def project_dir_basename(project_dir: str) -> str:
     return path_module.basename(value)
 
 
+# Cached because one search asks for it twice per memory, and a whole database
+# holds only a few different paths.
+@lru_cache(maxsize=1024)
 def canonicalize_project_dir(project_dir: str | None) -> str | None:
     """Return a comparison-safe project scope without changing stored values.
 

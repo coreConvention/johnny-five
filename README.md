@@ -150,7 +150,7 @@ set this for you.)
 | Tool | Description |
 |------|-------------|
 | `memory_store` | Store a memory with automatic near-duplicate detection and merge |
-| `memory_search` | Multi-signal retrieval: semantic similarity + recency + frequency + importance |
+| `memory_search` | Find memories by meaning and by exact words, anywhere in their text. Recency, frequency and importance only break near-ties |
 | `memory_recall` | Session-start recall — loads high-importance memories + semantically relevant context |
 | `memory_update` | Update content, importance, tags, type, or project scope (content changes re-embed automatically; a scope move keeps the old scope in metadata). Optional `expected_content_sha256` makes it write only if the content is still what you read; see [Conditional updates](#conditional-updates) |
 | `memory_forget` | Archive (soft delete) or permanently delete a memory |
@@ -295,14 +295,23 @@ An older MCP server refuses the unknown argument outright and writes nothing.)
 
 ### Multi-Signal Retrieval
 
-Every search combines four signals into a composite score:
+Every search combines five signals into a composite score, at most 1.30 with the default weights:
 
-| Signal | Weight | Description |
-|--------|--------|-------------|
-| Semantic similarity | 0.45 | Cosine similarity between query and memory embeddings |
-| Recency | 0.20 | Exponential decay based on days since last access |
-| Frequency | 0.10 | Log-scaled access count |
-| Importance | 0.25 | User-assigned score (0-10), decays daily at 0.995x |
+| Signal | `memory_recall` | `memory_search` | Description |
+|--------|--------|--------|-------------|
+| Semantic similarity | 0.45 | 0.71 | Cosine similarity between the query and the closest part of the memory |
+| Keyword overlap | 0.30 | 0.48 | Share of the query's words the memory contains, without common words and words of one or two letters (`v2` and `42` do count); in `memory_search` a rare word counts for more than a common one |
+| Recency | 0.20 | 0.04 | Exponential decay based on days since last access |
+| Frequency | 0.10 | 0.02 | Log-scaled access count |
+| Importance | 0.25 | 0.05 | User-assigned score (0-10), decays daily at 0.995x |
+
+Session start (`memory_recall`) uses the configured weights as they are: it often has little to match on, so what is recent and important matters. In `memory_search` someone asked for something, so the match decides. `MEMORY_SEARCH_PRIOR_SCALE` (default 0.2) is the share of the last three weights that a search keeps; the rest moves to the first two, and the total stays the same.
+
+### Long memories are searched in full
+
+The embedding model reads 256 tokens (roughly 900 characters) and silently ignores the rest. A longer memory therefore also gets a vector for each overlapping 128-token piece of its text, and a search scores it by whichever part is closest. Near-duplicate detection and the graph still compare whole memories. With another `MEMORY_MODEL_NAME` this works if its tokenizer reports where each token is, as the "fast" Hugging Face ones do; otherwise a memory is searched by what the model reads of it.
+
+Storing, updating, merging and importing memories stores their pieces too. A script that changes a memory's text directly in the database removes them. Memories that have none, for example after such a change or an upgrade, get all their vectors again in the background when the server starts, newest first. Search works meanwhile and finds those by their opening and their words, as before. On a database of 11,000 memories this took about 12 minutes and added about 100 MB.
 
 ### Three-Tier Aging
 
@@ -331,6 +340,8 @@ Archived memories are never merge targets, so a forgotten or superseded memory s
 
 ## Benchmarks
 
+> These numbers were measured before searches read long memories in full and ranked by relevance first ([#91](https://github.com/coreConvention/johnny-five/issues/91)); they have not been run again since.
+
 johnny-five's retrieval pipeline is measured against three published memory benchmarks using the same datasets and methodology mempalace reports their numbers on. Full methodology, per-category breakdowns, and reproducibility commands live in [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md).
 
 | Benchmark | Metric | johnny-five κ=0 | **johnny-five κ=0.30** | mempalace (published) |
@@ -356,7 +367,7 @@ Both are open-source, MIT-licensed, local-first memory systems for LLM agents. T
 | Primary target | Claude Code and Codex through one SSE service | Claude Code, Codex, general LLM agents |
 | MCP tool surface | **8 tools** (store / search / recall / update / forget / aging / consolidate / stats) | 29 tools (palace + drawer + wing + room + hall + kg + diary + tunnel operations) |
 | Store-call semantics | One `memory_store` with `type`, `tags`, `importance`, `metadata` | Separate `add_drawer` / `diary_write` / `kg_add` per content class |
-| Storage format | Digests, typically <500 chars (model-authored) | Verbatim chunks, 800 chars (no paraphrase) |
+| Storage format | Digests of any length (model-authored), indexed in full | Verbatim chunks, 800 chars (no paraphrase) |
 | Retrieval signals | α·sem + β·rec + γ·freq + δ·imp + κ·lex (5 signals, env-var configurable) | semantic + keyword + temporal + name + quoted-phrase boosts (hybrid v5) |
 | Optional LLM rerank | Not implemented (clean extension point in `rerank()`) | Haiku/Sonnet rerank → near-100% on LongMemEval |
 | DB engine | SQLite + sqlite-vec + FTS5 (one file, one volume) | ChromaDB |
@@ -433,6 +444,7 @@ All settings are configurable via `MEMORY_*` environment variables:
 | `MEMORY_GAMMA` | `0.10` | Frequency weight |
 | `MEMORY_DELTA` | `0.25` | Importance weight |
 | `MEMORY_KAPPA` | `0.30` | Lexical-overlap (keyword boost) weight |
+| `MEMORY_SEARCH_PRIOR_SCALE` | `0.2` | `memory_search` only: the share of `BETA`, `GAMMA` and `DELTA` to keep, from 0 to 1. The rest goes to `ALPHA` and `KAPPA`. `1` ranks a search with the weights as configured |
 | `MEMORY_DECAY_RATE` | `0.995` | Daily importance decay multiplier (aging) |
 | `MEMORY_RECENCY_DECAY` | `0.01` | Retrieval-time recency decay rate (per-day). `0.01` ≈ 69-day half-life; `0.002` ≈ 1-year half-life; `0.0` disables recency-based decay |
 | `MEMORY_HOT_ACCESS_THRESHOLD` | `3` | Min accesses in 30 days to stay in hot tier |
@@ -719,17 +731,18 @@ src/claude_memory/
 ├── config.py              # Pydantic settings (MEMORY_* env vars)
 ├── db/
 │   ├── connection.py      # SQLite connection (WAL, sqlite-vec, pragmas)
-│   ├── schema.py          # DDL: memories table, FTS5, vec0, indexes
+│   ├── schema.py          # DDL: memories table, FTS5, vec0, pieces, indexes
 │   └── queries.py         # Typed CRUD, FTS search, vector search
 ├── embeddings/
 │   └── encoder.py         # Thread-safe sentence-transformers wrapper
 ├── retrieval/
-│   ├── scorer.py          # 4-signal weighted scoring
+│   ├── scorer.py          # 5-signal weighted scoring
 │   ├── reranker.py        # Candidate merging + tier-aware filtering
 │   └── search.py          # Full retrieval pipeline orchestrator
 ├── lifecycle/
 │   ├── dedup.py           # Near-duplicate detection + merge-on-store
 │   ├── aging.py           # Importance decay + tier transitions
+│   ├── indexing.py        # Pieces for memories that have none yet
 │   └── consolidation.py   # Cold memory clustering + summarization
 ├── mcp/
 │   ├── tools.py           # MCP tool implementations

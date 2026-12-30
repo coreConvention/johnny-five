@@ -279,6 +279,7 @@ class TestTagFilterSurvivesPoolBound:
             project_dir: str | None = None,
             top_k: int = 50,
             recall_scope: bool = False,
+            required_tags: list[str] | None = None,
         ) -> list[tuple[str, float]]:
             return ranked_fts_hits[:top_k]
 

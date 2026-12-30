@@ -15,6 +15,8 @@ from claude_memory.db.queries import (
     MemoryRecord,
     get_memory,
     insert_memory,
+    replace_pieces,
+    replace_vector,
     search_vec,
     update_memory,
 )
@@ -256,21 +258,22 @@ def store_with_dedup(
             # would otherwise climb to 10 in five runs (issue #45).
             fields["content"] = merged_content
             fields["importance"] = min(existing.importance + 1.0, 10.0)
-        update_memory(conn, existing.id, **fields)
-
-        if content_changed:
-            # Re-embed the merged content in the vector table.
+            # Encoded before the first write, which takes SQLite's write lock.
             merged_embedding: list[float] = encoder.encode(merged_content)
-            conn.execute(
-                "UPDATE memories_vec SET embedding = ? WHERE id = ?",
-                (json.dumps(merged_embedding), existing.id),
-            )
+            merged_pieces: list[list[float]] = encoder.encode_pieces(merged_content)
+        if update_memory(conn, existing.id, **fields):
+            if content_changed:
+                replace_vector(conn, existing.id, merged_embedding)
+                replace_pieces(conn, existing.id, merged_pieces)
 
-        return DedupResult(
-            action="merged",
-            memory_id=existing.id,
-            merged_with=existing.id,
-        )
+            return DedupResult(
+                action="merged",
+                memory_id=existing.id,
+                merged_with=existing.id,
+            )
+        # Another session deleted it while the merged text was being encoded.
+        # The new text must not go with it, so it becomes a memory of its own.
+        existing = None
 
     # -- Step 2: no duplicate, or a snapshot replacing one — insert ---------
     superseded: str | None = existing.id if existing is not None else None
@@ -296,7 +299,9 @@ def store_with_dedup(
         metadata=metadata or {},
     )
 
+    pieces: list[list[float]] = encoder.encode_pieces(content)
     insert_memory(conn, record, embedding)
+    replace_pieces(conn, memory_id, pieces)
 
     if superseded is not None:
         update_memory(conn, superseded, tier="archived")

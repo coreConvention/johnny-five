@@ -367,11 +367,11 @@ class TestAutoConsolidationSettings:
 
     @pytest.mark.asyncio
     async def test_stop_handles_none(self) -> None:
-        """_stop_auto_consolidation tolerates a None task gracefully."""
-        from claude_memory.server import _stop_auto_consolidation
+        """_stop_background_task tolerates a None task gracefully."""
+        from claude_memory.server import _stop_background_task
 
         # Should not raise.
-        await _stop_auto_consolidation(None)
+        await _stop_background_task(None)
 
     @pytest.mark.asyncio
     async def test_loop_respects_minimum_interval(

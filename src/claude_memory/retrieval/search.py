@@ -20,17 +20,21 @@ from typing import TYPE_CHECKING
 
 from claude_memory.db.queries import (
     MemoryRecord,
+    closest_distances,
     get_always_load,
     get_memory,
     search_fts,
+    search_pieces,
     search_vec,
     update_access,
+    word_rarity,
 )
 from claude_memory.embeddings.encoder import EmbeddingEncoder
 from claude_memory.retrieval.reranker import (
     RetrievalCandidate,
     merge_candidates,
     rerank,
+    tokenize,
 )
 from claude_memory.retrieval.scorer import ScoredCandidate, ScoringWeights
 from claude_memory.scope import (
@@ -68,6 +72,34 @@ _CANDIDATE_POOL_MULTIPLIER: int = 3
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+def _vector_pool(
+    conn: sqlite3.Connection,
+    embedding: list[float],
+    top_k: int,
+    project_dir: str | None = None,
+    recall_scope: bool = False,
+    required_tags: list[str] | None = None,
+) -> list[tuple[str, float]]:
+    """The memories nearest to *embedding*, each by its closest part (issue #91).
+
+    A memory's own vector covers its opening, its pieces all of it. Up to *top_k*
+    memories come from each, so the pool never holds fewer than the opening alone
+    would find. All of them are then measured by both: the closest part of a
+    memory that its opening brought in may have just missed the other limit.
+    """
+    openings, pieces = (
+        search(
+            conn, embedding, top_k=top_k, project_dir=project_dir,
+            recall_scope=recall_scope, required_tags=required_tags,
+        )
+        for search in (search_vec, search_pieces)
+    )
+    if not pieces:
+        return openings
+    found: dict[str, None] = dict.fromkeys(memory_id for memory_id, _ in openings + pieces)
+    return list(closest_distances(conn, embedding, list(found)).items())
+
 
 def _lookup_records(
     conn: sqlite3.Connection,
@@ -397,20 +429,21 @@ def search_memories(
     #     filter (see search_vec's
     #     docstring), so its LIMIT is always safe to leave at the normal
     #     pool size — there is no global-then-filter step left to starve.
-    #   - search_fts and get_always_load have no SQL-level tag predicate, so
-    #     when tags are supplied their pools go genuinely unbounded (no
-    #     LIMIT at all) instead of capped-then-filtered — get_always_load
-    #     already had this mode (`limit=None`, issue #29); search_fts's
-    #     `top_k=None` mirrors it.
+    #   - search_fts takes required_tags too. Its pool stays unbounded when
+    #     tags are supplied, as it was before it could filter by them: only
+    #     tagged memories are in it.
+    #   - get_always_load has no SQL-level tag predicate, so when tags are
+    #     supplied its pool goes genuinely unbounded (no LIMIT at all,
+    #     `limit=None`, issue #29) instead of capped-then-filtered.
     pool_top_k: int = top_k * _CANDIDATE_POOL_MULTIPLIER
     unbounded_limit: int | None = None if tags else pool_top_k
 
-    vec_results: list[tuple[str, float]] = search_vec(
+    vec_results: list[tuple[str, float]] = _vector_pool(
         conn, query_embedding, top_k=pool_top_k,
         project_dir=project_dir, required_tags=tags,
     )
     fts_results: list[tuple[str, float]] = search_fts(
-        conn, query, project_dir=project_dir, top_k=unbounded_limit,
+        conn, query, project_dir=project_dir, top_k=unbounded_limit, required_tags=tags,
     )
     always_load_ids: list[str] = get_always_load(
         conn, project_dir=project_dir, limit=unbounded_limit,
@@ -436,9 +469,21 @@ def search_memories(
         records = _apply_project_scope_filter(records, project_dir)
         candidates = [c for c in candidates if c.memory_id in records]
 
+    # 4.7 A candidate that only the words or its importance brought in has no
+    #     distance yet, and the scorer reads that as "nothing in common". Measure
+    #     it, or a memory found by its exact words ranks below a vague one (#91).
+    unmeasured: list[RetrievalCandidate] = [c for c in candidates if c.vec_distance is None]
+    if unmeasured:
+        distances: dict[str, float] = closest_distances(
+            conn, query_embedding, [c.memory_id for c in unmeasured],
+        )
+        for candidate in unmeasured:
+            candidate.vec_distance = distances.get(candidate.memory_id)
+
     # 5. Rerank — pass query so keyword-overlap signal can score candidates.
     scored: list[ScoredCandidate] = rerank(
         candidates, records, weights=weights, top_k=top_k, query=query,
+        word_weights=word_rarity(conn, tokenize(query)),
     )
 
     # 6. Build results
@@ -528,7 +573,7 @@ def recall_session_memories(
     if initial_context.strip():
         query_embedding: list[float] = encoder.encode(initial_context)
 
-        vec_results: list[tuple[str, float]] = search_vec(
+        vec_results: list[tuple[str, float]] = _vector_pool(
             conn, query_embedding, top_k=top_k * _CANDIDATE_POOL_MULTIPLIER,
             project_dir=project_dir, recall_scope=True,
         )

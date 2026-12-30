@@ -36,7 +36,9 @@ if TYPE_CHECKING:
     from starlette.applications import Starlette
 
 from claude_memory.config import get_settings
+from claude_memory.lifecycle.indexing import index_waiting_memories
 from claude_memory.mcp.tools import (
+    _get_deps,
     tool_memory_aging,
     tool_memory_consolidate,
     tool_memory_forget,
@@ -126,8 +128,8 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="memory_search",
             description=(
-                "Search memories using multi-signal retrieval (semantic similarity, "
-                "recency, frequency, importance). Returns ranked results."
+                "Search memories by meaning and by exact words (names, error codes, "
+                "paths), anywhere in their text. Returns ranked results, best match first."
             ),
             annotations=_READ_ONLY,
             inputSchema={
@@ -467,8 +469,8 @@ async def _start_auto_consolidation_if_enabled() -> asyncio.Task | None:
     )
 
 
-async def _stop_auto_consolidation(task: asyncio.Task | None) -> None:
-    """Cancel the background task cleanly."""
+async def _stop_background_task(task: asyncio.Task | None) -> None:
+    """Cancel a background task cleanly."""
     if task is None or task.done():
         return
     task.cancel()
@@ -479,6 +481,36 @@ async def _stop_auto_consolidation(task: asyncio.Task | None) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Indexing memories that have no pieces stored (issue #91)
+# ---------------------------------------------------------------------------
+
+
+def _index_one_batch() -> int:
+    """Index one batch on a connection of its own; runs in a worker thread."""
+    conn, encoder, _ = _get_deps()
+    try:
+        return index_waiting_memories(conn, encoder)
+    finally:
+        conn.close()
+
+
+async def _index_waiting_memories() -> None:
+    """Work through every memory that is waiting, then end."""
+    total: int = 0
+    try:
+        while batch := await asyncio.to_thread(_index_one_batch):
+            total += batch
+    except Exception as exc:  # defensive: search works without the pieces
+        print(
+            f"[index] stopped after {total} memories, continues at the next start: {exc!r}",
+            file=sys.stderr, flush=True,
+        )
+        return
+    if total:
+        print(f"[index] done, {total} memories", file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------------------
 # Transport runners
 # ---------------------------------------------------------------------------
 
@@ -486,6 +518,7 @@ async def _stop_auto_consolidation(task: asyncio.Task | None) -> None:
 async def run_stdio() -> None:
     """Run the MCP server over stdio transport."""
     bg_task = await _start_auto_consolidation_if_enabled()
+    index_task = asyncio.create_task(_index_waiting_memories(), name="index-waiting-memories")
     try:
         async with stdio_server() as (read_stream, write_stream):
             await app.run(
@@ -494,7 +527,8 @@ async def run_stdio() -> None:
                 app.create_initialization_options(),
             )
     finally:
-        await _stop_auto_consolidation(bg_task)
+        await _stop_background_task(index_task)
+        await _stop_background_task(bg_task)
 
 
 def create_http_app() -> Starlette:
@@ -596,10 +630,14 @@ def create_http_app() -> Starlette:
         # semantics inside that scope.
         async with session_manager.run():
             bg_task = await _start_auto_consolidation_if_enabled()
+            index_task = asyncio.create_task(
+                _index_waiting_memories(), name="index-waiting-memories",
+            )
             try:
                 yield
             finally:
-                await _stop_auto_consolidation(bg_task)
+                await _stop_background_task(index_task)
+                await _stop_background_task(bg_task)
 
     starlette_app = Starlette(
         routes=[

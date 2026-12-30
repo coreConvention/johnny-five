@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
+import struct
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -14,6 +17,7 @@ from claude_memory.scope import (
     is_read_scope_compatible,
     is_recall_scope_compatible,
 )
+from claude_memory.stop_words import STOP_WORDS
 
 
 @dataclass
@@ -41,27 +45,41 @@ class MemoryRecord:
 # ── Helpers ──────────────────────────────────────────────────────────────
 
 
+def _register_once(
+    conn: sqlite3.Connection, name: str, arguments: int, function: Callable[..., object],
+) -> None:
+    """Add a deterministic SQL function to *conn*, unless it has it already.
+
+    SQLite refuses to replace a function while a statement is open, and the
+    vector and full-text tables keep one open until their writes are committed.
+    One search needs the same function several times.
+    """
+    known = conn.execute("SELECT 1 FROM pragma_function_list WHERE name = ?", (name,)).fetchall()
+    if not known:
+        conn.create_function(name, arguments, function, deterministic=True)
+
+
 def _register_read_scope_function(conn: sqlite3.Connection) -> None:
     """Register canonical project-scope matching for scoped SQL queries."""
-    conn.create_function(
+    _register_once(
+        conn,
         "j5_read_scope_compatible",
         2,
         lambda record_scope, requested_scope: int(
             is_read_scope_compatible(record_scope, requested_scope)
         ),
-        deterministic=True,
     )
 
 
 def _register_recall_scope_function(conn: sqlite3.Connection) -> None:
     """Register global-or-canonical-project matching for recall queries."""
-    conn.create_function(
+    _register_once(
+        conn,
         "j5_recall_scope_compatible",
         2,
         lambda record_scope, requested_scope: int(
             is_recall_scope_compatible(record_scope, requested_scope)
         ),
-        deterministic=True,
     )
 
 
@@ -84,20 +102,18 @@ def _utc_microseconds(value: object) -> int | None:
 
 def _register_utc_microseconds_function(conn: sqlite3.Connection) -> None:
     """Register ``j5_utc_microseconds(text)`` for exact instant ordering."""
-    conn.create_function(
-        "j5_utc_microseconds", 1, _utc_microseconds, deterministic=True,
-    )
+    _register_once(conn, "j5_utc_microseconds", 1, _utc_microseconds)
 
 
 def _register_recall_fts_scope_function(conn: sqlite3.Connection) -> None:
     """Register the recall predicate under an FTS-specific SQLite name."""
-    conn.create_function(
+    _register_once(
+        conn,
         "j5_recall_fts_scope_compatible",
         2,
         lambda record_scope, requested_scope: int(
             is_recall_scope_compatible(record_scope, requested_scope)
         ),
-        deterministic=True,
     )
 
 
@@ -217,7 +233,7 @@ def update_memory(
     still exactly that text. The comparison is part of the ``UPDATE`` itself,
     so it is decided under SQLite's write lock and no other writer can slip in
     between the check and the write. Comparing the text, rather than its hash,
-    needs no SQL function, so it avoids registering one per call (issue #31).
+    needs no SQL function.
 
     Returns the number of rows changed: 0 means the memory is missing or, with
     *expected_content*, that its content no longer matches.
@@ -261,22 +277,33 @@ def delete_memory(conn: sqlite3.Connection, id: str) -> None:
 
 # ── Search ───────────────────────────────────────────────────────────────
 
-# Characters that have special meaning in FTS5 query syntax.
-_FTS5_SPECIAL_CHARS = re.compile(r'["\(\)\*\+\-\:\^\{\}\?]')
+_FTS_MAX_WORDS: int = 40
 
 
 def _sanitize_fts_query(query: str) -> str:
-    """Escape a user-provided string for safe use in an FTS5 MATCH clause.
+    """Turn a user-provided string into an FTS5 MATCH clause that is safe to run.
 
-    Strips characters with special FTS5 meaning and wraps each remaining
-    token in double quotes so it is treated as a literal term.  Returns an
-    empty string if no usable tokens remain.
+    Only runs of letters, digits and underscores are kept, each in double
+    quotes, so nothing in the text can be read as query syntax. Returns an
+    empty string if there are none.
+
+    The terms are joined with ``OR``. FTS5 reads terms with nothing between
+    them as ``AND``, so a query written as a sentence matched only a memory
+    that held every one of its words, which is usually none (issue #91). The
+    BM25 order puts rows with more of the words, and rarer ones, first. Stop
+    words are left out, unless the query has nothing else.
+
+    Only the first :data:`_FTS_MAX_WORDS` words count. Session start passes a
+    whole note as its query, and with a thousand words nearly every memory
+    matches and has to be ranked, which took over a second.
     """
-    # Remove special characters.
-    cleaned: str = _FTS5_SPECIAL_CHARS.sub(" ", query)
-    # Split into tokens, wrap each in quotes.
-    tokens: list[str] = [f'"{t}"' for t in cleaned.split() if t]
-    return " ".join(tokens)
+    # FTS5 ignores case, and an underscore alone matches nothing. Neither a second
+    # spelling nor an underscore may take up one of the places.
+    words: list[str] = list(
+        {word.lower(): word for word in re.findall(r"\w+", query) if word.strip("_")}.values(),
+    )
+    telling: list[str] = [word for word in words if word.lower() not in STOP_WORDS]
+    return " OR ".join(f'"{word}"' for word in (telling or words)[:_FTS_MAX_WORDS])
 
 
 def _l2_to_cosine_distance(l2_dist: float) -> float:
@@ -294,6 +321,7 @@ def search_fts(
     project_dir: str | None = None,
     top_k: int | None = 50,
     recall_scope: bool = False,
+    required_tags: list[str] | None = None,
 ) -> list[tuple[str, float]]:
     """Full-text search via FTS5.
 
@@ -311,6 +339,8 @@ def search_fts(
     caller doing its own downstream filtering, e.g. a strict tags[] AND
     filter, can ask for the whole matching set rather than risk a bound
     truncating away the row that filter needs).
+
+    *required_tags* keeps only memories that have every one of the tags.
     """
     safe_query: str = _sanitize_fts_query(query)
     if not safe_query:
@@ -318,6 +348,12 @@ def search_fts(
 
     limit_clause: str = "\n            LIMIT ?" if top_k is not None else ""
     limit_params: tuple[int, ...] = (top_k,) if top_k is not None else ()
+
+    tag_clause: str = ""
+    tag_params: list[str] = []
+    if required_tags:
+        tag_sql, tag_params = _tags_exact_predicate(required_tags)
+        tag_clause = f"\n              AND m.id IN (SELECT id FROM memories WHERE {tag_sql})"
 
     if recall_scope:
         _register_recall_fts_scope_function(conn)
@@ -327,11 +363,11 @@ def search_fts(
             FROM memories_fts AS fts
             JOIN memories AS m ON m.rowid = fts.rowid
             WHERE memories_fts MATCH ?
-              AND m.tier IS NOT 'archived'
+              AND m.tier IS NOT 'archived'{tag_clause}
               AND j5_recall_fts_scope_compatible(m.project_dir, ?) = 1
             ORDER BY fts.rank{limit_clause}
-            """,  # noqa: S608 — limit_clause is one of two fixed literals above
-            (safe_query, project_dir, *limit_params),
+            """,  # noqa: S608 — both clauses are fixed text, with every value bound
+            (safe_query, *tag_params, project_dir, *limit_params),
         ).fetchall()
     elif project_dir is not None:
         _register_read_scope_function(conn)
@@ -341,11 +377,11 @@ def search_fts(
             FROM memories_fts AS fts
             JOIN memories AS m ON m.rowid = fts.rowid
             WHERE memories_fts MATCH ?
-              AND m.tier IS NOT 'archived'
+              AND m.tier IS NOT 'archived'{tag_clause}
               AND j5_read_scope_compatible(m.project_dir, ?) = 1
             ORDER BY fts.rank{limit_clause}
             """,  # noqa: S608
-            (safe_query, project_dir, *limit_params),
+            (safe_query, *tag_params, project_dir, *limit_params),
         ).fetchall()
     else:
         rows = conn.execute(
@@ -354,12 +390,29 @@ def search_fts(
             FROM memories_fts AS fts
             JOIN memories AS m ON m.rowid = fts.rowid
             WHERE memories_fts MATCH ?
-              AND m.tier IS NOT 'archived'
+              AND m.tier IS NOT 'archived'{tag_clause}
             ORDER BY fts.rank{limit_clause}
             """,  # noqa: S608
-            (safe_query, *limit_params),
+            (safe_query, *tag_params, *limit_params),
         ).fetchall()
     return [(row["id"], row["rank"]) for row in rows]
+
+
+def word_rarity(conn: sqlite3.Connection, words: set[str]) -> dict[str, float]:
+    """How much each of *words* tells memories apart: higher in fewer of them.
+
+    The usual inverse document frequency. A project's own name is in most of its
+    memories and says little; an error code is in two and says nearly everything.
+    Never 0, not even if another session has just deleted the last memory.
+    """
+    total: int = max(1, conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0])
+    rarity: dict[str, float] = {}
+    for word in words:
+        found: int = conn.execute(
+            "SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH ?", (f'"{word}"',),
+        ).fetchone()[0]
+        rarity[word] = math.log(1 + total / (1 + found))
+    return rarity
 
 
 def _tags_exact_predicate(tags: list[str]) -> tuple[str, list[str]]:
@@ -379,6 +432,33 @@ def _tags_exact_predicate(tags: list[str]) -> tuple[str, list[str]]:
         clauses.append("EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)")
         params.append(tag)
     return " AND ".join(clauses), params
+
+
+def _eligible_memories(
+    conn: sqlite3.Connection,
+    project_dir: str | None,
+    recall_scope: bool,
+    required_tags: list[str] | None,
+) -> tuple[str, list[object]]:
+    """The ``WHERE`` clause on *memories*, with its values, for a vector search."""
+    predicates: list[str] = ["tier IS NOT 'archived'"]
+    params: list[object] = []
+
+    if recall_scope:
+        _register_recall_scope_function(conn)
+        predicates.append("j5_recall_scope_compatible(project_dir, ?) = 1")
+        params.append(project_dir)
+    elif project_dir is not None:
+        _register_read_scope_function(conn)
+        predicates.append("j5_read_scope_compatible(project_dir, ?) = 1")
+        params.append(project_dir)
+
+    if required_tags:
+        tag_sql, tag_params = _tags_exact_predicate(required_tags)
+        predicates.append(tag_sql)
+        params.extend(tag_params)
+
+    return " AND ".join(predicates), params
 
 
 def search_vec(
@@ -423,24 +503,9 @@ def search_vec(
     :func:`search_fts` / ``get_always_load``, there is no unbounded mode
     here: vec0 rejects a KNN query with no bound at all.
     """
-    predicates: list[str] = ["tier IS NOT 'archived'"]
-    params: list[object] = []
-
-    if recall_scope:
-        _register_recall_scope_function(conn)
-        predicates.append("j5_recall_scope_compatible(project_dir, ?) = 1")
-        params.append(project_dir)
-    elif project_dir is not None:
-        _register_read_scope_function(conn)
-        predicates.append("j5_read_scope_compatible(project_dir, ?) = 1")
-        params.append(project_dir)
-
-    if required_tags:
-        tag_sql, tag_params = _tags_exact_predicate(required_tags)
-        predicates.append(tag_sql)
-        params.extend(tag_params)
-
-    where_clause: str = " AND ".join(predicates)
+    where_clause, params = _eligible_memories(
+        conn, project_dir, recall_scope, required_tags,
+    )
     rows = conn.execute(
         f"""\
         SELECT id, distance
@@ -457,6 +522,118 @@ def search_vec(
         (row["id"], _l2_to_cosine_distance(row["distance"]))
         for row in rows
     ]
+
+
+# ── Pieces of long memories (issue #91) ──────────────────────────────────
+
+def _vector_blob(embedding: list[float]) -> bytes:
+    """*embedding* in sqlite-vec's binary form.
+
+    ``vec_distance_L2`` reads its arguments again for every row, and reading 384
+    numbers from JSON takes longer than comparing them.
+    """
+    return struct.pack(f"{len(embedding)}f", *embedding)
+
+
+def replace_pieces(
+    conn: sqlite3.Connection,
+    memory_id: str,
+    pieces: list[list[float]],
+) -> None:
+    """Store the vectors of *memory_id*'s pieces and mark it as indexed.
+
+    An empty *pieces* is a short memory: its single vector covers all of it.
+    Call it after writing the content, in the same transaction, because the
+    triggers in :mod:`claude_memory.db.schema` drop the old pieces on that write.
+    """
+    conn.execute("DELETE FROM memory_pieces WHERE memory_id = ?", (memory_id,))
+    conn.executemany(
+        "INSERT INTO memory_pieces (memory_id, embedding) VALUES (?, ?)",
+        [(memory_id, _vector_blob(piece)) for piece in pieces],
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO memories_indexed (memory_id) VALUES (?)", (memory_id,),
+    )
+
+
+def replace_vector(conn: sqlite3.Connection, memory_id: str, embedding: list[float]) -> None:
+    """Store *embedding* as the memory's own vector, whether it has one or not."""
+    known = conn.execute("SELECT 1 FROM memories_vec WHERE id = ?", (memory_id,)).fetchall()
+    conn.execute(
+        "UPDATE memories_vec SET embedding = ? WHERE id = ?"
+        if known
+        else "INSERT INTO memories_vec (embedding, id) VALUES (?, ?)",
+        (json.dumps(embedding), memory_id),
+    )
+
+
+def memories_to_index(conn: sqlite3.Connection, limit: int) -> list[tuple[str, str]]:
+    """Up to *limit* ``(id, content)`` pairs whose pieces are not stored, newest first."""
+    rows = conn.execute(
+        """\
+        SELECT id, content FROM memories
+        WHERE id NOT IN (SELECT memory_id FROM memories_indexed)
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
+    return [(row["id"], row["content"]) for row in rows]
+
+
+def search_pieces(
+    conn: sqlite3.Connection,
+    embedding: list[float],
+    top_k: int = 50,
+    project_dir: str | None = None,
+    recall_scope: bool = False,
+    required_tags: list[str] | None = None,
+) -> list[tuple[str, float]]:
+    """Like :func:`search_vec`, scoring each memory by its closest piece."""
+    where_clause, params = _eligible_memories(
+        conn, project_dir, recall_scope, required_tags,
+    )
+    rows = conn.execute(
+        f"""\
+        SELECT memory_id, MIN(vec_distance_L2(embedding, ?)) AS distance
+        FROM memory_pieces
+        WHERE memory_id IN (SELECT id FROM memories WHERE {where_clause})
+        GROUP BY memory_id
+        ORDER BY distance
+        LIMIT ?
+        """,  # noqa: S608 — see search_vec
+        (_vector_blob(embedding), *params, top_k),
+    ).fetchall()
+    return [
+        (row["memory_id"], _l2_to_cosine_distance(row["distance"]))
+        for row in rows
+    ]
+
+
+def closest_distances(
+    conn: sqlite3.Connection,
+    embedding: list[float],
+    memory_ids: list[str],
+) -> dict[str, float]:
+    """Cosine distance from *embedding* to the closest part of each memory."""
+    vector: bytes = _vector_blob(embedding)
+    ids: str = json.dumps(memory_ids)
+    rows = conn.execute(
+        """\
+        SELECT v.id AS memory_id, vec_distance_L2(v.embedding, ?) AS distance
+        FROM json_each(?) AS wanted CROSS JOIN memories_vec AS v ON v.id = wanted.value
+        UNION ALL
+        SELECT memory_id, vec_distance_L2(embedding, ?)
+        FROM memory_pieces
+        WHERE memory_id IN (SELECT value FROM json_each(?))
+        """,
+        (vector, ids, vector, ids),
+    ).fetchall()
+    closest: dict[str, float] = {}
+    for row in rows:
+        distance: float = _l2_to_cosine_distance(row["distance"])
+        closest[row["memory_id"]] = min(distance, closest.get(row["memory_id"], distance))
+    return closest
 
 
 # ── Retrieval helpers ────────────────────────────────────────────────────

@@ -29,7 +29,14 @@ import sys
 
 from claude_memory.config import get_settings
 from claude_memory.db.connection import get_connection
-from claude_memory.db.queries import MemoryRecord, get_memory, insert_memory, update_memory
+from claude_memory.db.queries import (
+    MemoryRecord,
+    get_memory,
+    insert_memory,
+    replace_pieces,
+    replace_vector,
+    update_memory,
+)
 from claude_memory.embeddings.encoder import get_encoder
 
 
@@ -118,27 +125,24 @@ def main() -> int:
             if hasattr(embedding, "tolist"):
                 embedding = embedding.tolist()
 
-            if existing:
-                update_memory(
-                    conn,
-                    id=record.id,
-                    content=record.content,
-                    summary=record.summary,
-                    type=record.type,
-                    tags=record.tags,
-                    importance=record.importance,
-                    tier=record.tier,
-                    project_dir=record.project_dir,
-                    metadata=record.metadata,
-                )
-                conn.execute(
-                    "UPDATE memories_vec SET embedding = ? WHERE id = ?",
-                    (json.dumps(embedding), record.id),
-                )
+            if existing and update_memory(
+                conn,
+                id=record.id,
+                content=record.content,
+                summary=record.summary,
+                type=record.type,
+                tags=record.tags,
+                importance=record.importance,
+                tier=record.tier,
+                project_dir=record.project_dir,
+                metadata=record.metadata,
+            ):
+                replace_vector(conn, record.id, embedding)
                 updated += 1
             else:
                 insert_memory(conn, record, embedding)
                 inserted += 1
+            replace_pieces(conn, record.id, encoder.encode_pieces(record.content))
 
         if not args.dry_run:
             conn.commit()

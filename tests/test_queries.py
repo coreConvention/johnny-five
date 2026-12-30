@@ -347,13 +347,7 @@ class TestGetAlwaysLoad:
         project_dir: str | None = None,
         prefix: str = "grow",
     ) -> None:
-        """Insert *count* memories that all clear the always-load threshold.
-
-        Commits before returning: an open write transaction plus a cached
-        SELECT makes SQLite refuse the ``create_function`` call that every
-        scope-aware query performs (issue #31), so an uncommitted seed would
-        fail the *next* read rather than this one.
-        """
+        """Insert *count* memories that all clear the always-load threshold."""
         for i in range(count):
             record = _make_record(
                 id=f"{prefix}-{i:04d}",
@@ -362,7 +356,17 @@ class TestGetAlwaysLoad:
                 project_dir=project_dir,
             )
             insert_memory(conn, record, encoder.encode(record.content))
-        conn.commit()
+
+    def test_reads_keep_working_between_uncommitted_writes(
+        self,
+        db_conn: sqlite3.Connection,
+        mock_encoder: MockEncoder,
+    ) -> None:
+        """SQLite refuses to replace a function during a write (issue #31)."""
+        for batch in range(3):
+            self._seed_growing_corpus(db_conn, mock_encoder, 5, prefix=f"batch-{batch}")
+            assert db_conn.in_transaction
+            assert len(get_always_load(db_conn, project_dir=None)) == 5 * (batch + 1)
 
     def test_unbounded_by_default(
         self,
@@ -514,9 +518,6 @@ class TestGetAlwaysLoad:
         insert_memory(db_conn, earlier, mock_encoder.encode(earlier.content))
         later = _make_record(id="later", importance=8.0)
         insert_memory(db_conn, later, mock_encoder.encode(later.content))
-        # Commit before the first scope-aware read: an open write transaction
-        # plus a cached SELECT makes SQLite refuse create_function (issue #31).
-        db_conn.commit()
 
         before: list[str] = get_always_load(db_conn, project_dir=None, limit=2)
         assert before == ["later", "earlier"]
