@@ -125,19 +125,18 @@ def main() -> int:
             if hasattr(embedding, "tolist"):
                 embedding = embedding.tolist()
 
-            if existing:
-                update_memory(
-                    conn,
-                    id=record.id,
-                    content=record.content,
-                    summary=record.summary,
-                    type=record.type,
-                    tags=record.tags,
-                    importance=record.importance,
-                    tier=record.tier,
-                    project_dir=record.project_dir,
-                    metadata=record.metadata,
-                )
+            if existing and update_memory(
+                conn,
+                id=record.id,
+                content=record.content,
+                summary=record.summary,
+                type=record.type,
+                tags=record.tags,
+                importance=record.importance,
+                tier=record.tier,
+                project_dir=record.project_dir,
+                metadata=record.metadata,
+            ):
                 replace_vector(conn, record.id, embedding)
                 updated += 1
             else:

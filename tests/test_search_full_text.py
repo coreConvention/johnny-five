@@ -30,6 +30,7 @@ from claude_memory.db.queries import (
     insert_memory,
     memories_to_index,
     replace_pieces,
+    replace_vector,
     search_fts,
     search_pieces,
     search_vec,
@@ -258,6 +259,59 @@ class TestPiecesFollowTheText:
         merged = get_memory(conn, first.memory_id)
         assert merged is not None and "and boats" in merged.content
         assert [id for id, distance in search_pieces(conn, _unit(1), top_k=1) if distance < 0.01] == [first.memory_id]
+
+
+class TestDeletedWhileItsNewTextWasEncoded:
+    """Encoding runs before the write, so another session can delete the memory in between."""
+
+    @pytest.fixture()
+    def encoder(self, tmp_path: Path) -> TopicEncoder:
+        class DeletedMeanwhile(TopicEncoder):
+            done: bool = False
+
+            def encode_pieces(self, text: str) -> list[list[float]]:
+                if not self.done:
+                    self.done = True
+                    other = _real_vec_connection(tmp_path / "vec.db")
+                    delete_memory(other, "m")
+                    other.commit()
+                    other.close()
+                return super().encode_pieces(text)
+
+        return DeletedMeanwhile()
+
+    async def test_an_update_says_so_and_stores_no_vectors(
+        self, conn: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, encoder: TopicEncoder,
+    ) -> None:
+        _add(conn, "m", [])
+        conn.commit()
+        monkeypatch.setattr(
+            tools, "_get_deps", lambda: (_real_vec_connection(tmp_path / "vec.db"), encoder, MemorySettings()),
+        )
+
+        answer = await tools.tool_memory_update("m", content="about boats")
+
+        assert answer == {"updated": False, "memory_id": "m", "error": "Memory not found"}
+        assert _stored(conn) == (0, 0)
+        assert conn.execute("SELECT COUNT(*) FROM memories_vec").fetchone()[0] == 0
+
+    def test_a_merge_keeps_the_new_text_as_its_own_memory(
+        self, conn: sqlite3.Connection, encoder: TopicEncoder,
+    ) -> None:
+        _add(conn, "m", [])
+        replace_vector(conn, "m", TopicEncoder.topics["boats"])
+        conn.commit()
+
+        result = store_with_dedup(
+            conn, encoder, content="about boats", type="lesson", tags=[], project_dir=PROJECT,  # type: ignore[arg-type]
+        )
+
+        assert result.action == "inserted"
+        kept = get_memory(conn, result.memory_id)
+        assert kept is not None and kept.content == "about boats"
+        assert search_vec(conn, TopicEncoder.topics["boats"], top_k=5) == [
+            (result.memory_id, pytest.approx(0.0, abs=1e-6)),
+        ]
 
 
 # ── Filling in what is missing ───────────────────────────────────────────

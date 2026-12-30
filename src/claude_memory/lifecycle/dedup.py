@@ -261,17 +261,19 @@ def store_with_dedup(
             # Encoded before the first write, which takes SQLite's write lock.
             merged_embedding: list[float] = encoder.encode(merged_content)
             merged_pieces: list[list[float]] = encoder.encode_pieces(merged_content)
-        update_memory(conn, existing.id, **fields)
+        if update_memory(conn, existing.id, **fields):
+            if content_changed:
+                replace_vector(conn, existing.id, merged_embedding)
+                replace_pieces(conn, existing.id, merged_pieces)
 
-        if content_changed:
-            replace_vector(conn, existing.id, merged_embedding)
-            replace_pieces(conn, existing.id, merged_pieces)
-
-        return DedupResult(
-            action="merged",
-            memory_id=existing.id,
-            merged_with=existing.id,
-        )
+            return DedupResult(
+                action="merged",
+                memory_id=existing.id,
+                merged_with=existing.id,
+            )
+        # Another session deleted it while the merged text was being encoded.
+        # The new text must not go with it, so it becomes a memory of its own.
+        existing = None
 
     # -- Step 2: no duplicate, or a snapshot replacing one — insert ---------
     superseded: str | None = existing.id if existing is not None else None

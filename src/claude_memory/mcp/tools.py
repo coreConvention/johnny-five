@@ -533,9 +533,11 @@ async def tool_memory_update(
             expected_content=existing.content if expected_hash is not None else None,
             **fields,
         )
-        if expected_hash is not None and changed == 0:
+        if changed == 0:
             conn.rollback()
-            return _content_conflict(memory_id)
+            if expected_hash is not None:
+                return _content_conflict(memory_id)
+            return {"updated": False, "memory_id": memory_id, "error": "Memory not found"}
 
         if new_embedding is not None:
             replace_vector(conn, memory_id, new_embedding)
