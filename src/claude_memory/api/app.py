@@ -19,12 +19,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from claude_memory.api import routes
+from claude_memory.mcp.tools import TextTooLong
 
 # src/claude_memory/dashboard/  (packaged with the wheel; present in the image).
 _DASHBOARD_DIR: Path = Path(__file__).resolve().parent.parent / "dashboard"
@@ -48,6 +49,11 @@ def create_app() -> FastAPI:
     # of forcing fields out of it to save bytes.
     app.add_middleware(GZipMiddleware, minimum_size=1024)
     app.include_router(routes.router)
+
+    @app.exception_handler(TextTooLong)
+    async def text_too_long(_: Request, exc: TextTooLong) -> JSONResponse:
+        """A memory or search text over the limit is the caller's error, not a 500."""
+        return JSONResponse(status_code=413, content={"detail": str(exc)})
 
     @app.get("/", include_in_schema=False)
     async def index() -> FileResponse:

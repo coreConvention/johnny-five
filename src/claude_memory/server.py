@@ -90,7 +90,7 @@ async def list_tools() -> list[Tool]:
                 "properties": {
                     "content": {
                         "type": "string",
-                        "description": "The memory content to store",
+                        "description": "The memory content to store, at most 100,000 characters",
                     },
                     "type": {
                         "type": "string",
@@ -247,7 +247,7 @@ async def list_tools() -> list[Tool]:
                     },
                     "content": {
                         "type": "string",
-                        "description": "New content text (triggers re-embedding)",
+                        "description": "New content text, at most 100,000 characters (triggers re-embedding)",
                     },
                     "importance": {
                         "type": "number",
