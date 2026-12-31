@@ -414,7 +414,9 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             "error": str(exc),
             "tool": name,
         }
-        return [TextContent(type="text", text=json.dumps(error_response, indent=2))]
+        # Raised, not returned: only then does the MCP library set isError, and a
+        # caller that goes by the flag would take a refused memory for a stored one.
+        raise RuntimeError(json.dumps(error_response, indent=2)) from exc
 
 
 # ---------------------------------------------------------------------------

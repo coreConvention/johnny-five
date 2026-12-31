@@ -10,11 +10,12 @@ from __future__ import annotations
 import json
 
 import pytest
+from mcp.types import CallToolRequest, CallToolRequestParams
 from fastapi.testclient import TestClient
 
 from claude_memory.api.app import create_app
 from claude_memory.mcp import tools
-from claude_memory.server import call_tool
+from claude_memory.server import app
 
 MAX_TEXT_CHARS = 100_000
 TOO_LONG: str = "x" * (MAX_TEXT_CHARS + 1)
@@ -47,8 +48,12 @@ def _nothing_is_opened(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize(("name", "arguments"), MCP_CALLS, ids=[name for name, _ in MCP_CALLS])
 async def test_an_mcp_call_with_a_text_over_the_limit_is_refused(name: str, arguments: dict) -> None:
-    [answer] = await call_tool(name, arguments)
+    # Through the registered handler, because that is what sets the error flag.
+    request = CallToolRequest(method="tools/call", params=CallToolRequestParams(name=name, arguments=arguments))
+    result = (await app.request_handlers[CallToolRequest](request)).root
 
+    assert result.isError is True, "a refused text must not look stored"
+    [answer] = result.content
     error: str = json.loads(answer.text)["error"]
     assert "100,001 characters" in error and "at most 100,000" in error
     assert len(answer.text) < 500, "the answer repeats the text"
