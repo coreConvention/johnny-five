@@ -42,9 +42,31 @@ from claude_memory.retrieval.search import (
 from claude_memory.scope import is_exact_scope_match
 
 
+# The longest memory or search text a call may send. Encoding runs in the server's
+# event loop, about 1.4 s at this length, and every other session waits for it.
+MAX_TEXT_CHARS: int = 100_000
+
+
+class TextTooLong(ValueError):
+    """A memory or search text is longer than :data:`MAX_TEXT_CHARS`."""
+
+
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+
+def _refuse_too_long(text: str, name: str) -> None:
+    """Raise :class:`TextTooLong` if *text*, the argument called *name*, is over the limit.
+
+    Checked here, where both the MCP server and the HTTP API pass, and not in
+    their schemas: a schema error repeats the whole text in its message.
+    """
+    if len(text) > MAX_TEXT_CHARS:
+        raise TextTooLong(
+            f"{name} has {len(text):,} characters; at most {MAX_TEXT_CHARS:,} are accepted. "
+            "Nothing was done. Shorten it, or split it into several."
+        )
 
 
 def _get_deps() -> tuple[sqlite3.Connection, EmbeddingEncoder, MemorySettings]:
@@ -253,6 +275,7 @@ async def tool_memory_store(
     metadata:
         Optional arbitrary metadata dict.
     """
+    _refuse_too_long(content, "content")
     conn, encoder, settings = _get_deps()
     try:
         result: DedupResult = store_with_dedup(
@@ -329,6 +352,7 @@ async def tool_memory_search(
         nobody chose to make, such as a hook that lists memories at every
         session start (issue #61).
     """
+    _refuse_too_long(query, "query")
     conn, encoder, settings = _get_deps()
     try:
         effective_top_k: int = top_k if top_k is not None else settings.top_k
@@ -393,6 +417,7 @@ async def tool_memory_recall(
         nobody chose to make, such as a hook that lists memories at every
         session start (issue #61).
     """
+    _refuse_too_long(initial_context, "initial_context")
     conn, encoder, settings = _get_deps()
     try:
         effective_top_k: int = top_k if top_k is not None else settings.top_k
@@ -464,6 +489,8 @@ async def tool_memory_update(
         memory and apply the edit again. It guards the content only, whichever
         fields the update sets.
     """
+    if content is not None:
+        _refuse_too_long(content, "content")
     expected_hash: str | None = None
     if expected_content_sha256 is not None:
         expected_hash = expected_content_sha256.strip().lower()

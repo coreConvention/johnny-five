@@ -90,7 +90,7 @@ async def list_tools() -> list[Tool]:
                 "properties": {
                     "content": {
                         "type": "string",
-                        "description": "The memory content to store",
+                        "description": "The memory content to store, at most 100,000 characters",
                     },
                     "type": {
                         "type": "string",
@@ -247,7 +247,7 @@ async def list_tools() -> list[Tool]:
                     },
                     "content": {
                         "type": "string",
-                        "description": "New content text (triggers re-embedding)",
+                        "description": "New content text, at most 100,000 characters (triggers re-embedding)",
                     },
                     "importance": {
                         "type": "number",
@@ -414,7 +414,9 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             "error": str(exc),
             "tool": name,
         }
-        return [TextContent(type="text", text=json.dumps(error_response, indent=2))]
+        # Raised, not returned: only then does the MCP library set isError, and a
+        # caller that goes by the flag would take a refused memory for a stored one.
+        raise RuntimeError(json.dumps(error_response, indent=2)) from exc
 
 
 # ---------------------------------------------------------------------------

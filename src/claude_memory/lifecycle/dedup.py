@@ -93,6 +93,25 @@ def _merge_content(existing: str, new: str, max_chars: int) -> str:
     return _MERGE_MARKER.join([first, *kept])
 
 
+def _may_merge_into(record: MemoryRecord, project_dir: str | None, session_state: bool) -> bool:
+    """Whether a new text of this project and kind may be merged into *record*.
+
+    It needs the same exact project scope and the same kind: a session-state
+    snapshot only matches another snapshot, and any other memory only matches a
+    non-snapshot. Otherwise a note could be appended into a snapshot that the
+    next snapshot then archives, and a snapshot merged into a note would tag
+    that note as session-state (issue #46).
+
+    An archived row never matches: the merge sets ``tier="hot"``, so merging
+    into one would bring a forgotten or superseded memory back (issue #48).
+    """
+    return (
+        record.tier != "archived"
+        and is_exact_scope_match(record.project_dir, project_dir)
+        and _is_session_state(record.tags) == session_state
+    )
+
+
 def _find_near_duplicate(
     conn: sqlite3.Connection,
     embedding: list[float],
@@ -100,17 +119,7 @@ def _find_near_duplicate(
     dedup_threshold: float,
     session_state: bool,
 ) -> MemoryRecord | None:
-    """Find the nearest live, compatible duplicate without foreign-candidate starvation.
-
-    Compatible means the same exact project scope and the same kind: a
-    session-state snapshot only matches another snapshot, and any other memory
-    only matches a non-snapshot. Otherwise a note could be appended into a
-    snapshot that the next snapshot then archives, and a snapshot merged into
-    a note would tag that note as session-state (issue #46).
-
-    Archived rows never match: the merge sets ``tier="hot"``, so merging into
-    one would bring a forgotten or superseded memory back (issue #48).
-    """
+    """Find the nearest duplicate :func:`_may_merge_into` allows, without foreign-candidate starvation."""
     candidate_limit: int = 5
     while True:
         candidates: list[tuple[str, float]] = search_vec(
@@ -124,12 +133,7 @@ def _find_near_duplicate(
                 return None
 
             existing: MemoryRecord | None = get_memory(conn, candidate_id)
-            if existing is None or existing.tier == "archived":
-                continue
-            if (
-                is_exact_scope_match(existing.project_dir, project_dir)
-                and _is_session_state(existing.tags) == session_state
-            ):
+            if existing is not None and _may_merge_into(existing, project_dir, session_state):
                 return existing
 
         if len(candidates) < candidate_limit:
@@ -232,47 +236,56 @@ def store_with_dedup(
         # -- Merge into existing record ------------------------------------
         merged_content: str = _merge_content(existing.content, content, merge_max_chars)
         content_changed: bool = merged_content != existing.content
-
-        now: str = datetime.now(timezone.utc).isoformat()
-
-        # Merge tags (union of existing and new, preserving order).
-        existing_tags: list[str] = (
-            json.loads(existing.tags) if isinstance(existing.tags, str) else (existing.tags or [])
-        )
-        new_tags: list[str] = tags or []
-        merged_tags: list[str] = list(dict.fromkeys(existing_tags + new_tags))
-
-        # Merge metadata.
-        existing_meta: dict = (
-            json.loads(existing.metadata) if isinstance(existing.metadata, str) else (existing.metadata or {})
-        )
-        merged_meta: dict = {**existing_meta, **(metadata or {})}
-
-        fields: dict[str, object] = {
-            "tags": merged_tags,
-            "metadata": merged_meta,
-            "tier": "hot",
-        }
         if content_changed:
-            # Only new text earns the bump: a scheduled writer repeating itself
-            # would otherwise climb to 10 in five runs (issue #45).
-            fields["content"] = merged_content
-            fields["importance"] = min(existing.importance + 1.0, 10.0)
-            # Encoded before the first write, which takes SQLite's write lock.
+            # Encoded before the write lock is taken, so other sessions can keep
+            # writing meanwhile.
             merged_embedding: list[float] = encoder.encode(merged_content)
             merged_pieces: list[list[float]] = encoder.encode_pieces(merged_content)
-        if update_memory(conn, existing.id, **fields):
+
+        # In that time another session or the dashboard may have changed the
+        # memory. From here on nobody can, so what is read now is what the merge
+        # is written over (issue #93).
+        own_transaction: bool = not conn.in_transaction
+        if own_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        current: MemoryRecord | None = get_memory(conn, existing.id)
+        if (
+            current is not None
+            and current.content == existing.content
+            and _may_merge_into(current, project_dir, snapshot)
+        ):
+            current_tags: list[str] = (
+                json.loads(current.tags) if isinstance(current.tags, str) else (current.tags or [])
+            )
+            current_meta: dict = (
+                json.loads(current.metadata) if isinstance(current.metadata, str) else (current.metadata or {})
+            )
+            fields: dict[str, object] = {
+                # Union of the stored and the new ones, preserving order.
+                "tags": list(dict.fromkeys(current_tags + (tags or []))),
+                "metadata": {**current_meta, **(metadata or {})},
+                "tier": "hot",
+            }
             if content_changed:
-                replace_vector(conn, existing.id, merged_embedding)
-                replace_pieces(conn, existing.id, merged_pieces)
+                # Only new text earns the bump: a scheduled writer repeating itself
+                # would otherwise climb to 10 in five runs (issue #45).
+                fields["content"] = merged_content
+                fields["importance"] = min(current.importance + 1.0, 10.0)
+            update_memory(conn, current.id, **fields)
+            if content_changed:
+                replace_vector(conn, current.id, merged_embedding)
+                replace_pieces(conn, current.id, merged_pieces)
 
             return DedupResult(
                 action="merged",
-                memory_id=existing.id,
-                merged_with=existing.id,
+                memory_id=current.id,
+                merged_with=current.id,
             )
-        # Another session deleted it while the merged text was being encoded.
-        # The new text must not go with it, so it becomes a memory of its own.
+        # It was edited, archived, moved or deleted. Writing the merge would undo
+        # that, and dropping the new text would lose it, so the new text becomes
+        # a memory of its own.
+        if own_transaction:
+            conn.rollback()
         existing = None
 
     # -- Step 2: no duplicate, or a snapshot replacing one — insert ---------

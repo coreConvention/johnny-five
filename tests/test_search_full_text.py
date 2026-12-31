@@ -38,7 +38,7 @@ from claude_memory.db.queries import (
 )
 from claude_memory.embeddings import encoder as encoder_module
 from claude_memory.embeddings.encoder import EmbeddingEncoder
-from claude_memory.lifecycle.dedup import store_with_dedup
+from claude_memory.lifecycle.dedup import DedupResult, store_with_dedup
 from claude_memory.lifecycle.indexing import index_waiting_memories
 from claude_memory.mcp import tools
 from claude_memory.retrieval.search import recall_session_memories, search_memories
@@ -312,6 +312,67 @@ class TestDeletedWhileItsNewTextWasEncoded:
         assert search_vec(conn, TopicEncoder.topics["boats"], top_k=5) == [
             (result.memory_id, pytest.approx(0.0, abs=1e-6)),
         ]
+
+
+class TestChangedWhileTheMergedTextWasEncoded:
+    """Encoding runs before the write, so another writer can change the memory in between (issue #93)."""
+
+    @staticmethod
+    def _merge(conn: sqlite3.Connection, tmp_path: Path, change: dict[str, object]) -> DedupResult:
+        """Store a near-duplicate of "m" while another connection makes *change* to "m"."""
+
+        class ChangedMeanwhile(TopicEncoder):
+            done: bool = False
+
+            def encode_pieces(self, text: str) -> list[list[float]]:
+                if not self.done:
+                    self.done = True
+                    other = _real_vec_connection(tmp_path / "vec.db")
+                    update_memory(other, "m", **change)
+                    other.commit()
+                    other.close()
+                return super().encode_pieces(text)
+
+        _add(conn, "m", [], content="boats are slow")
+        update_memory(conn, "m", tags=["first"], metadata={"a": 1}, importance=5.0)
+        replace_vector(conn, "m", TopicEncoder.topics["boats"])
+        conn.commit()
+        result = store_with_dedup(
+            conn, ChangedMeanwhile(), content="about boats", type="lesson",  # type: ignore[arg-type]
+            tags=["new"], metadata={"b": 2}, project_dir=PROJECT,
+        )
+        conn.commit()
+        return result
+
+    @pytest.mark.parametrize("change", [
+        {"content": "boats are fast"},
+        {"tier": "archived"},
+        {"project_dir": "/projects/another"},
+        {"tags": ["session-state"]},
+    ], ids=["edited", "archived", "moved", "made a snapshot"])
+    def test_the_change_stays_and_the_new_text_is_a_memory_of_its_own(
+        self, conn: sqlite3.Connection, tmp_path: Path, change: dict[str, object],
+    ) -> None:
+        result = self._merge(conn, tmp_path, change)
+
+        changed = get_memory(conn, "m")
+        assert changed is not None
+        assert {key: getattr(changed, key) for key in change} == change
+        assert "about boats" not in changed.content
+        assert result.action == "inserted"
+        kept = get_memory(conn, result.memory_id)
+        assert kept is not None and (kept.content, kept.tags) == ("about boats", ["new"])
+
+    def test_tags_metadata_and_importance_changed_meanwhile_are_merged_too(
+        self, conn: sqlite3.Connection, tmp_path: Path,
+    ) -> None:
+        result = self._merge(conn, tmp_path, {"tags": ["second"], "metadata": {"c": 3}, "importance": 8.0})
+
+        assert (result.action, result.memory_id) == ("merged", "m")
+        merged = get_memory(conn, "m")
+        assert merged is not None
+        assert merged.content.startswith("boats are slow") and merged.content.endswith("about boats")
+        assert (merged.tags, merged.metadata, merged.importance) == (["second", "new"], {"c": 3, "b": 2}, 9.0)
 
 
 # ── Filling in what is missing ───────────────────────────────────────────
